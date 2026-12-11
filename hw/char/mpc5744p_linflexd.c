@@ -980,7 +980,8 @@ static int linflexd_can_receive(void *opaque)
         /* Bytes arriving now are lost, as on the chip */
         return 1;
     }
-    if (s->uartsr & UARTSR_DRF) {
+    if ((s->uartsr & UARTSR_DRF) ||
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->rx_next) {
         /* Hold the rest until software takes the frame (see top) */
         return 0;
     }
@@ -1210,6 +1211,10 @@ static void linflexd_write_uartcr(MPC5744PLinFlexDState *s, uint32_t nv)
     uint32_t allowed = 0;
 
     nv &= UARTCR_MASK;
+    if (!s->has_fifo_mode) {
+        /* LINFlex without FIFO mode (MPC560xB): bits 8-9 are reserved */
+        nv &= ~(UARTCR_TFBM | UARTCR_RFBM);
+    }
     if (linflexd_in_init(s)) {
         allowed |= UARTCR_UART;
         if (old & UARTCR_UART) {
@@ -1313,7 +1318,13 @@ static MemTxResult linflexd_write(void *opaque, hwaddr addr, uint64_t data,
 
         s->uartsr &= ~clear;
         if (clear & UARTSR_DRF) {
-            qemu_chr_fe_accept_input(&s->chr);
+            /*
+             * The next character arrives a character time later: software
+             * that clears DRF before it reads BDRM still reads this one.
+             */
+            s->rx_next = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         10 * linflexd_bit_ns(s);
+            timer_mod(s->rx_timer, s->rx_next);
         }
         linflexd_update_irq(s);
         break;
@@ -1424,6 +1435,8 @@ static const Property linflexd_properties[] = {
                        80000000),
     /* A LIN transceiver on the pins: what TXD sends comes back on RXD */
     DEFINE_PROP_BOOL("echo", MPC5744PLinFlexDState, echo, false),
+    DEFINE_PROP_BOOL("has-fifo-mode", MPC5744PLinFlexDState, has_fifo_mode,
+                     true),
 };
 
 static const VMStateDescription vmstate_linflexd = {

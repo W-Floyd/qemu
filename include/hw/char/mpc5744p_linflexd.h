@@ -50,6 +50,7 @@ struct MPC5744PLinFlexDState {
     bool tx_routed;
     bool rx_routed;
     const char *name;   /* QOM child name, for traces and logs */
+    bool has_fifo_mode;         /* property: UARTCR TFBM/RFBM exist */
     QEMUTimer *rx_timer;        /* paces LIN reception */
     QEMUTimer *tx_timer;        /* the end of a LIN transmission */
     QEMUTimer *timeout_timer;   /* LIN header and response timeout */
