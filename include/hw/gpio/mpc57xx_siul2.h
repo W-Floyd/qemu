@@ -104,7 +104,7 @@ OBJECT_DECLARE_TYPE(MPC57xxSIUL2State, MPC57xxSIUL2Class, MPC57XX_SIUL2)
 
 #define MPC57XX_SIUL2_MODULE_HIZ    2       /* module output driver off */
 
-#define MPC57XX_SIUL2_MAX_MODULE_OUT    256
+#define MPC57XX_SIUL2_MAX_MODULE_OUT    512
 
 /* One pad of the chip, from the manual's pin table */
 typedef struct MPC57xxPad {
