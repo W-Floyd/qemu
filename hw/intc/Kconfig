@@ -132,3 +132,6 @@ config MPC5744P_INTC
 
 config MPC5748G_INTC
     bool
+
+config MPC5607B_INTC
+    bool
