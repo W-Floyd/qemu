@@ -203,6 +203,15 @@ config DEVKIT_MPC5748G
     select E200_SIL
     select E200_BOARD
 
+config MPC5607B
+    bool
+    default y
+    depends on PPC
+    select MPC5607B_INTC
+    select MPC5744P_PIT
+    select MPC5744P_LINFLEXD
+    select UNIMP
+
 config E500
     bool
     imply AT24C
