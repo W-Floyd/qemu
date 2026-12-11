@@ -33,7 +33,7 @@
 
 #define A_MCR       0x00
 #define A_CH0       0x100
-#define A_CH_END    (A_CH0 + 0x10 * MPC5744P_PIT_NUM_CHANNELS)
+#define A_CH_END    (A_CH0 + 0x10 * s->num_channels)
 #define CH_LDVAL    0x0
 #define CH_CVAL     0x4
 #define CH_TCTRL    0x8
@@ -220,6 +220,11 @@ static void pit_realize(DeviceState *dev, Error **errp)
                    TYPE_MPC5744P_PIT);
         return;
     }
+    if (s->num_channels == 0 || s->num_channels > MPC5744P_PIT_NUM_CHANNELS) {
+        error_setg(errp, "%s: num-channels must be 1-%d", TYPE_MPC5744P_PIT,
+                   MPC5744P_PIT_NUM_CHANNELS);
+        return;
+    }
     for (i = 0; i < MPC5744P_PIT_NUM_CHANNELS; i++) {
         MPC5744PPITChannel *c = &s->ch[i];
 
@@ -258,6 +263,7 @@ static const VMStateDescription vmstate_pit = {
 static const Property pit_properties[] = {
     DEFINE_PROP_UINT32("clock-frequency", MPC5744PPITState, freq_hz,
                        40000000),
+    DEFINE_PROP_UINT32("num-channels", MPC5744PPITState, num_channels, 4),
 };
 
 static void pit_class_init(ObjectClass *klass, const void *data)
