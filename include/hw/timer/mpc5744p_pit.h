@@ -19,7 +19,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PPITState, MPC5744P_PIT)
 
 #define MPC5744P_PIT_MMIO_SIZE      0x4000
-#define MPC5744P_PIT_NUM_CHANNELS   4
+#define MPC5744P_PIT_NUM_CHANNELS   8   /* the most of any user */
 
 typedef struct MPC5744PPITChannel {
     struct MPC5744PPITState *pit;
@@ -35,6 +35,7 @@ struct MPC5744PPITState {
 
     MemoryRegion mmio;
     uint32_t freq_hz;       /* property: the module clock */
+    uint32_t num_channels;  /* property: channels this chip has */
     uint32_t mcr;
     MPC5744PPITChannel ch[MPC5744P_PIT_NUM_CHANNELS];
 };
