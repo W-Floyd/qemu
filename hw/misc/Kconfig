@@ -361,3 +361,6 @@ config MALI_G51
 
 config TCC_ADC
     bool
+
+config TCC_JPU
+    bool
