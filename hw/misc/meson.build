@@ -165,6 +165,16 @@ system_ss.add(when: 'CONFIG_E200_LAB', if_true: files('e200_lab.c',
                                                     'e200_lab_spi.c'))
 system_ss.add(when: 'CONFIG_MPC5748G_MC_ME', if_true: files('mpc5748g_mc_me.c'))
 system_ss.add(when: 'CONFIG_MPC5748G_SEMA42', if_true: files('mpc5748g_sema42.c'))
+system_ss.add(when: 'CONFIG_TCC_CKC', if_true: files('tcc_ckc.c'))
+system_ss.add(when: 'CONFIG_TCC_DIGEST', if_true: files('tcc_digest.c'))
+system_ss.add(when: 'CONFIG_TCC_RNG', if_true: files('tcc_rng.c'))
+system_ss.add(when: 'CONFIG_TCC_MEMORY_CONFIG', if_true: files('tcc_memory_config.c'))
+system_ss.add(when: 'CONFIG_TCC_CLUSTER_CKC', if_true: files('tcc_cluster_ckc.c'))
+system_ss.add(when: 'CONFIG_TCC_VIDEO_CKC', if_true: files('tcc_video_ckc.c'))
+system_ss.add(when: 'CONFIG_TCC_MAILBOX', if_true: files('tcc_mailbox.c'))
+system_ss.add(when: 'CONFIG_TCC_GPIO', if_true: files('tcc_gpio.c'))
+system_ss.add(when: 'CONFIG_TCC_I2C', if_true: files('tcc_i2c.c'))
+system_ss.add(when: 'CONFIG_TCC_ADC', if_true: files('tcc_adc.c'))
 
 system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
 

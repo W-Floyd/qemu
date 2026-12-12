@@ -37,4 +37,6 @@ system_ss.add(when: 'CONFIG_AVR_TIMER16', if_true: files('avr_timer16.c'))
 
 system_ss.add(when: 'CONFIG_HEX_QTIMER', if_true: files('qct-qtimer.c'))
 system_ss.add(when: 'CONFIG_MPC5744P_PIT', if_true: files('mpc5744p_pit.c'))
+system_ss.add(when: 'CONFIG_TCC_TIMER', if_true: files('tcc_timer.c'))
 system_ss.add(when: 'CONFIG_MPC5744P_FLEXPWM', if_true: files('mpc5744p_flexpwm.c'))
+system_ss.add(when: 'CONFIG_TCC_TIMER_CHANNELS', if_true: files('tcc_timer_channels.c'))

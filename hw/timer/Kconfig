@@ -85,3 +85,9 @@ config MPC5744P_PIT
 
 config MPC5744P_FLEXPWM
     bool
+
+config TCC_TIMER
+    bool
+
+config TCC_TIMER_CHANNELS
+    bool

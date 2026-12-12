@@ -328,3 +328,33 @@ config MPC5748G_MC_ME
 
 config MPC5748G_SEMA42
     bool
+
+config TCC_CKC
+    bool
+
+config TCC_DIGEST
+    bool
+
+config TCC_RNG
+    bool
+
+config TCC_MEMORY_CONFIG
+    bool
+
+config TCC_VIDEO_CKC
+    bool
+
+config TCC_CLUSTER_CKC
+    bool
+
+config TCC_MAILBOX
+    bool
+
+config TCC_GPIO
+    bool
+
+config TCC_I2C
+    bool
+
+config TCC_ADC
+    bool
