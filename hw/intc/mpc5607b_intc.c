@@ -116,10 +116,11 @@ static void intc_write_byte(MPC5607BINTCState *s, hwaddr addr, uint8_t val)
     if (addr >= A_SSCIR && addr < A_SSCIR + MPC5607B_INTC_NUM_SW) {
         int n = addr - A_SSCIR;
 
-        if (val & SSCIR_CLR) {
-            s->level[n] = 0;
-        } else if (val & SSCIR_SET) {
+        /* CLR clears the flag only when SET is not written with it */
+        if (val & SSCIR_SET) {
             s->level[n] = 1;
+        } else if (val & SSCIR_CLR) {
+            s->level[n] = 0;
         }
     } else if (addr >= A_PSR && addr < A_PSR + MPC5607B_INTC_NUM_VECTORS) {
         s->psr[addr - A_PSR] = val & PRI_MASK;
