@@ -356,5 +356,8 @@ config TCC_GPIO
 config TCC_I2C
     bool
 
+config MALI_G51
+    bool
+
 config TCC_ADC
     bool
