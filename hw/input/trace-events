@@ -53,3 +53,7 @@ virtio_input_queue_full(void) "queue full"
 lasips2_reg_read(unsigned int size, int id, uint64_t addr, const char *name, uint64_t val) "%u %d addr 0x%"PRIx64 "%s -> 0x%"PRIx64
 lasips2_reg_write(unsigned int size, int id, uint64_t addr, const char *name, uint64_t val) "%u %d addr 0x%"PRIx64 "%s <- 0x%"PRIx64
 lasips2_intr(unsigned int val) "%d"
+
+# focaltech_ts.c
+focaltech_ts_report(int event, int x, int y) "event %d x %d y %d"
+focaltech_ts_read(uint8_t reg, uint8_t val) "reg 0x%02x = 0x%02x"
