@@ -176,6 +176,7 @@ system_ss.add(when: 'CONFIG_TCC_GPIO', if_true: files('tcc_gpio.c'))
 system_ss.add(when: 'CONFIG_TCC_I2C', if_true: files('tcc_i2c.c'))
 system_ss.add(when: 'CONFIG_TCC_ADC', if_true: files('tcc_adc.c'))
 system_ss.add(when: 'CONFIG_TCC_JPU', if_true: files('tcc_jpu.c'))
+system_ss.add(when: 'CONFIG_TCC_CM4', if_true: files('tcc_cm4_config.c', 'tcc_cm4_aes.c'))
 system_ss.add(when: 'CONFIG_MALI_G51', if_true: files('mali_g51.c'))
 
 system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))

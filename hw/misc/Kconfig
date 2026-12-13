@@ -364,3 +364,6 @@ config TCC_ADC
 
 config TCC_JPU
     bool
+
+config TCC_CM4
+    bool
