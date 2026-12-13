@@ -24,9 +24,14 @@
  *     CAN_RXIMRn with MCR[IRMQ] = 1, else CAN_RX14MASK, CAN_RX15MASK or
  *     CAN_RXMGMASK;
  *   - self reception unless MCR[SRXDIS] = 1.
- * A frame is on the bus as soon as it is written: there is no arbitration,
- * no bit timing and no error. The free running timer counts bits at a
- * nominal 500 kbit/s.
+ * A frame sent is on the bus as soon as it is written: there is no
+ * arbitration and no error. Frames from the bus backend, which hands them
+ * over as fast as the host makes them, are received one after another at
+ * the bus's rate, each when its last bit would have passed (data frames of
+ * 47 + 8 * DLC bits, 67 + 8 * DLC extended, without stuffing), so that the
+ * guest has a frame's time to take each from its buffer as on a real bus.
+ * The bit rate, for that and for the free running timer, is a nominal
+ * 500 kbit/s.
  * Not modelled: the Rx FIFO (MCR[RFEN]), remote frame replies, buffer
  * locking, abort (MCR[AEN]), error and bus-off states, listen-only and
  * loop-back modes, the ECC registers.
@@ -220,6 +225,54 @@ static bool fc_rx(MPC5744PFlexCANState *s, const qemu_can_frame *f, int skip)
     return true;
 }
 
+/* How long f takes on the bus, in QEMU_CLOCK_VIRTUAL ns */
+static int64_t fc_frame_ns(const qemu_can_frame *f)
+{
+    int bits = (f->can_id & QEMU_CAN_EFF_FLAG ? 67 : 47) +
+               (f->can_id & QEMU_CAN_RTR_FLAG ? 0 : 8 * MIN(f->can_dlc, 8));
+
+    return muldiv64(bits, NANOSECONDS_PER_SECOND, TIMER_HZ);
+}
+
+static void fc_bus_schedule(MPC5744PFlexCANState *s)
+{
+    const qemu_can_frame *f;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->rx_len || timer_pending(s->bus_timer)) {
+        return;
+    }
+    f = &s->rx_queue[s->rx_head];
+    s->bus_free = MAX(s->bus_free, now) + fc_frame_ns(f);
+    timer_mod(s->bus_timer, s->bus_free);
+}
+
+/* The frame at the head of the queue has passed: receive it */
+static void fc_bus_timer(void *opaque)
+{
+    MPC5744PFlexCANState *s = opaque;
+    qemu_can_frame f = s->rx_queue[s->rx_head];
+
+    s->rx_head = (s->rx_head + 1) % MPC5744P_FLEXCAN_RX_QUEUE;
+    s->rx_len--;
+    /* A module that left the bus meanwhile, or lost CAN Rx, misses it */
+    if (fc_running(s) && s->rx_routed) {
+        fc_rx(s, &f, -1);
+        fc_update_irq(s);
+    }
+    fc_bus_schedule(s);
+}
+
+static void fc_bus_flush(MPC5744PFlexCANState *s)
+{
+    s->rx_head = 0;
+    s->rx_len = 0;
+    s->bus_free = 0;
+    if (s->bus_timer) {
+        timer_del(s->bus_timer);
+    }
+}
+
 static void fc_tx(MPC5744PFlexCANState *s, int n)
 {
     uint32_t *mb = fc_mb(s, n);
@@ -282,6 +335,7 @@ static void fc_soft_reset(MPC5744PFlexCANState *s)
     s->regs[R(A_IMASK2)] = 0;
     s->regs[R(A_IFLAG1)] = 0;
     s->regs[R(A_IFLAG2)] = 0;
+    fc_bus_flush(s);
 }
 
 static void fc_write_mcr(MPC5744PFlexCANState *s, uint32_t val)
@@ -418,9 +472,16 @@ static ssize_t fc_receive(CanBusClientState *client,
             frames[i].flags & QEMU_CAN_FRMF_TYPE_FD) {
             continue;
         }
-        fc_rx(s, &frames[i], -1);
+        if (s->rx_len == MPC5744P_FLEXCAN_RX_QUEUE) {
+            /* More than the bus could carry meanwhile: the newest is lost */
+            trace_mpc5744p_flexcan_rx_lost(frames[i].can_id);
+            continue;
+        }
+        s->rx_queue[(s->rx_head + s->rx_len) % MPC5744P_FLEXCAN_RX_QUEUE] =
+            frames[i];
+        s->rx_len++;
     }
-    fc_update_irq(s);
+    fc_bus_schedule(s);
     return frames_cnt;
 }
 
@@ -435,6 +496,7 @@ static void fc_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R(A_MCR)] = MCR_RESET;
+    fc_bus_flush(s);
     /* The global masks reset to all ones: every identifier bit compares */
     s->regs[R(A_RXMGMASK)] = 0xffffffffu;
     s->regs[R(A_RX14MASK)] = 0xffffffffu;
@@ -487,6 +549,7 @@ static void fc_realize(DeviceState *dev, Error **errp)
 {
     MPC5744PFlexCANState *s = MPC5744P_FLEXCAN(dev);
 
+    s->bus_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fc_bus_timer, s);
     if (s->canbus) {
         s->bus_client.info = &fc_bus_client_info;
         if (can_bus_insert_client(s->canbus, &s->bus_client) < 0) {
@@ -496,10 +559,69 @@ static void fc_realize(DeviceState *dev, Error **errp)
     }
 }
 
+static const VMStateDescription vmstate_fc_frame = {
+    .name = TYPE_MPC5744P_FLEXCAN "/frame",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(can_id, qemu_can_frame),
+        VMSTATE_UINT8(can_dlc, qemu_can_frame),
+        VMSTATE_UINT8(flags, qemu_can_frame),
+        VMSTATE_UINT8_SUB_ARRAY(data, qemu_can_frame, 0, 8),  /* not CAN FD */
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool fc_bus_needed(void *opaque)
+{
+    MPC5744PFlexCANState *s = opaque;
+
+    return s->rx_len > 0;
+}
+
+static int fc_bus_post_load(void *opaque, int version_id)
+{
+    MPC5744PFlexCANState *s = opaque;
+
+    return s->rx_head < MPC5744P_FLEXCAN_RX_QUEUE &&
+           s->rx_len <= MPC5744P_FLEXCAN_RX_QUEUE ? 0 : -EINVAL;
+}
+
+/* Only while frames are on their way: a stream without it has none */
+static const VMStateDescription vmstate_fc_bus = {
+    .name = TYPE_MPC5744P_FLEXCAN "/bus",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = fc_bus_needed,
+    .post_load = fc_bus_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(rx_queue, MPC5744PFlexCANState,
+                             MPC5744P_FLEXCAN_RX_QUEUE, 1, vmstate_fc_frame,
+                             qemu_can_frame),
+        VMSTATE_UINT32(rx_head, MPC5744PFlexCANState),
+        VMSTATE_UINT32(rx_len, MPC5744PFlexCANState),
+        VMSTATE_INT64(bus_free, MPC5744PFlexCANState),
+        VMSTATE_TIMER_PTR(bus_timer, MPC5744PFlexCANState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static int fc_pre_load(void *opaque)
+{
+    /* What was on its way before the load is not in the loaded machine */
+    fc_bus_flush(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_fc = {
     .name = TYPE_MPC5744P_FLEXCAN,
     .version_id = 2,
     .minimum_version_id = 2,
+    .pre_load = fc_pre_load,
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_fc_bus,
+        NULL
+    },
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, MPC5744PFlexCANState,
                              MPC5744P_FLEXCAN_NUM_REGS),
