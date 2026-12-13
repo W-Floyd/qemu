@@ -210,6 +210,10 @@ config MPC5607B
     select MPC5607B_INTC
     select MPC5744P_PIT
     select MPC5744P_LINFLEXD
+    select MPC57XX_DSPI
+    select MPC5744P_FLEXCAN
+    select SPI_SWITCH_MONITOR
+    select OR_IRQ
     select UNIMP
 
 config E500

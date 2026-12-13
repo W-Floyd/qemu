@@ -7,11 +7,18 @@
  * The core is the e200z4251n3 model: like the e200z0h it executes VLE
  * only, has no MMU and takes interrupts at IVPR plus a fixed offset.
  *
- * Modelled: INTC (mpc5607b-intc), PIT (8 channels, the MPC5744P model)
- * and LINFlex_0-7 (the MPC5744P LINFlexD model without FIFO mode, the
- * same UART-mode layout). The rest of the two peripheral windows is
+ * Modelled: INTC (mpc5607b-intc), PIT (8 channels, the MPC5744P model),
+ * LINFlex_0-7 (the MPC5744P LINFlexD model without FIFO mode, the same
+ * UART-mode layout), DSPI_0 (the MPC57xx DSPI) and FlexCAN_0-2 (the
+ * MPC5744P FlexCAN: the same 64 buffers and groups, except that buffers
+ * 32-63 share one vector here). The rest of the two peripheral windows is
  * unimplemented-device slots: reads return 0, accesses are logged with
  * -d unimp.
+ *
+ * Board: a switch monitor (spi-switch-monitor) on DSPI_0 PCS0, its input
+ * word set by "switches" and, while running, by qom-set on
+ * /machine/switch-monitor's "inputs". "canbus0" to "canbus2" put FlexCAN_0-2
+ * on -object can-bus buses.
  *
  * Boot (MPC5607BRM 4.3.5, BAM): the first of the boot sectors at 0x0,
  * 0x4000, 0x10000, 0x1C000, 0x20000 and 0x30000 whose RCHW BOOT_ID is
@@ -33,6 +40,12 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/char/mpc5744p_linflexd.h"
+#include "hw/core/clock.h"
+#include "hw/core/qdev-clock.h"
+#include "hw/core/or-irq.h"
+#include "hw/net/mpc5744p_flexcan.h"
+#include "hw/ssi/mpc57xx_dspi.h"
+#include "net/can_emu.h"
 #include "hw/intc/mpc5607b_intc.h"
 #include "hw/misc/unimp.h"
 #include "hw/timer/mpc5744p_pit.h"
@@ -58,6 +71,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5607BMachineState, MPC5607B_MACHINE)
 #define PIT_CLOCK_HZ    64000000
 #define LINFLEX_BASE    0xFFE40000
 #define NUM_LINFLEX     8
+#define DSPI0_BASE      0xFFF90000
+#define DSPI0_IRQ       74              /* TFUF/RFOF, EOQF, TFFF, TCF, RFDF */
+#define SPI_CLOCK_HZ    64000000
+#define FLEXCAN_BASE    0xFFFC0000
+#define NUM_FLEXCAN     3
 
 #define WIN_LO_BASE     0xC3F80000      /* flash config .. PIT */
 #define WIN_LO_SIZE     0x80000
@@ -71,6 +89,8 @@ static const int pit_irq[8] = { 59, 60, 61, 127, 128, 129, 130, 131 };
 static const int linflex_rx_irq[NUM_LINFLEX] = {
     79, 99, 119, 122, 187, 199, 216, 224,
 };
+/* ESR[ERR_INT], then bus off and warnings; buffers 0-3 at +3 to 32-63 at +8 */
+static const int flexcan_irq[NUM_FLEXCAN] = { 65, 85, 105 };
 
 struct MPC5607BMachineState {
     MachineState parent_obj;
@@ -80,6 +100,13 @@ struct MPC5607BMachineState {
     MPC5607BINTCState intc;
     MPC5744PPITState pit;
     MPC5744PLinFlexDState linflex[NUM_LINFLEX];
+    MPC57xxDSPIState dspi0;
+    MPC5744PFlexCANState flexcan[NUM_FLEXCAN];
+    OrIRQState flexcan_hi[NUM_FLEXCAN];     /* buffers 32-63 */
+    Clock *spi_clk;
+    DeviceState *swmon;
+    CanBusState *canbus[NUM_FLEXCAN];
+    uint32_t switches;
 
     uint32_t start;
     bool have_start;
@@ -198,12 +225,83 @@ static void mpc5607b_init(MachineState *machine)
         }
     }
 
+    s->spi_clk = clock_new(OBJECT(s), "spi-clk");
+    clock_set_hz(s->spi_clk, SPI_CLOCK_HZ);
+    object_initialize_child(OBJECT(s), "dspi_0", &s->dspi0, TYPE_MPC57XX_DSPI);
+    qdev_prop_set_uint8(DEVICE(&s->dspi0), "num-pcs", 8);
+    qdev_connect_clock_in(DEVICE(&s->dspi0), "clk", s->spi_clk);
+    sysbus_realize(SYS_BUS_DEVICE(&s->dspi0), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->dspi0), 0, DSPI0_BASE);
+    for (i = 0; i < MPC57XX_DSPI_NUM_IRQS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->dspi0), i,
+                           intc_in(s, DSPI0_IRQ + i));
+    }
+    s->swmon = qdev_new("spi-switch-monitor");
+    object_property_add_child(OBJECT(s), "switch-monitor", OBJECT(s->swmon));
+    object_property_set_uint(OBJECT(s->swmon), "inputs", s->switches,
+                             &error_fatal);
+    /* On PCS0: the DSPI selects SSI peripherals by their cs_index */
+    ssi_realize_and_unref(s->swmon, s->dspi0.ssi, &error_fatal);
+
+    for (i = 0; i < NUM_FLEXCAN; i++) {
+        g_autofree char *name = g_strdup_printf("flexcan_%d", i);
+        g_autofree char *hi = g_strdup_printf("flexcan_%d-hi", i);
+        SysBusDevice *can;
+        DeviceState *or;
+
+        object_initialize_child(OBJECT(s), name, &s->flexcan[i],
+                                TYPE_MPC5744P_FLEXCAN);
+        can = SYS_BUS_DEVICE(&s->flexcan[i]);
+        if (s->canbus[i]) {
+            object_property_set_link(OBJECT(can), "canbus",
+                                     OBJECT(s->canbus[i]), &error_fatal);
+        }
+        sysbus_realize(can, &error_fatal);
+        sysbus_mmio_map(can, 0, FLEXCAN_BASE + i * 0x4000);
+
+        object_initialize_child(OBJECT(s), hi, &s->flexcan_hi[i], TYPE_OR_IRQ);
+        or = DEVICE(&s->flexcan_hi[i]);
+        qdev_prop_set_uint16(or, "num-lines", 4);
+        qdev_realize(or, NULL, &error_fatal);
+        qdev_connect_gpio_out(or, 0, intc_in(s, flexcan_irq[i] + 8));
+
+        /* error, bus off; buffers 0-3, 4-7, 8-11, 12-15, 16-31 */
+        sysbus_connect_irq(can, 0, intc_in(s, flexcan_irq[i]));
+        sysbus_connect_irq(can, 1, intc_in(s, flexcan_irq[i] + 1));
+        for (j = 2; j < 7; j++) {
+            sysbus_connect_irq(can, j, intc_in(s, flexcan_irq[i] + 1 + j));
+        }
+        for (j = 7; j < MPC5744P_FLEXCAN_NUM_IRQS; j++) {
+            sysbus_connect_irq(can, j, qdev_get_gpio_in(or, j - 7));
+        }
+    }
+
     if (machine->firmware) {
         mpc5607b_load_flash(s, machine->firmware);
     } else {
         warn_report("mpc5607b: no -bios image; the core stays halted");
     }
     qemu_register_reset(mpc5607b_reset, s);
+}
+
+static void mpc5607b_instance_init(Object *obj)
+{
+    MPC5607BMachineState *s = MPC5607B_MACHINE(obj);
+    int i;
+
+    object_property_add_uint32_ptr(obj, "switches", &s->switches,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "switches",
+        "Switch monitor input word at reset (bits 24..1)");
+    for (i = 0; i < NUM_FLEXCAN; i++) {
+        g_autofree char *name = g_strdup_printf("canbus%d", i);
+
+        object_property_add_link(obj, name, TYPE_CAN_BUS,
+                                 (Object **)&s->canbus[i],
+                                 object_property_allow_set_link, 0);
+        object_property_set_description(obj, name,
+            "CAN bus (-object can-bus) for this FlexCAN");
+    }
 }
 
 static void mpc5607b_class_init(ObjectClass *oc, const void *data)
@@ -223,6 +321,7 @@ static const TypeInfo mpc5607b_machine_info = {
     .name          = TYPE_MPC5607B_MACHINE,
     .parent        = TYPE_MACHINE,
     .instance_size = sizeof(MPC5607BMachineState),
+    .instance_init = mpc5607b_instance_init,
     .class_init    = mpc5607b_class_init,
 };
 
