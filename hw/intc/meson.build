@@ -96,3 +96,4 @@ specific_ss.add(when: ['CONFIG_KVM', 'CONFIG_LOONGARCH_DINTC'],
 system_ss.add(when: 'CONFIG_MPC5744P_INTC', if_true: files('mpc5744p_intc.c'))
 system_ss.add(when: 'CONFIG_MPC5748G_INTC', if_true: files('mpc5748g_intc.c'))
 system_ss.add(when: 'CONFIG_MPC5607B_INTC', if_true: files('mpc5607b_intc.c'))
+system_ss.add(when: 'CONFIG_TCC_VPIC', if_true: files('tcc_vpic.c'))

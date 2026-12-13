@@ -135,3 +135,6 @@ config MPC5748G_INTC
 
 config MPC5607B_INTC
     bool
+
+config TCC_VPIC
+    bool
