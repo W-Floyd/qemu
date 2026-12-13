@@ -26,6 +26,11 @@
 #include "system/dma.h"
 #include "system/address-spaces.h"
 #include "system/memory_cached.h"
+/* Fragment rendering through Metal on Apple Silicon hosts; MALI_GPU_METAL=0
+ * in the environment selects the CPU renderer. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define MALI_GPU_METAL
+#endif
 #include "mali-exec.h"
 
 #define TYPE_MALI_G51 "mali-g51"

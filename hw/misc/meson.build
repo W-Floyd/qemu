@@ -178,6 +178,12 @@ system_ss.add(when: 'CONFIG_TCC_ADC', if_true: files('tcc_adc.c'))
 system_ss.add(when: 'CONFIG_TCC_JPU', if_true: files('tcc_jpu.c'))
 system_ss.add(when: 'CONFIG_TCC_CM4', if_true: files('tcc_cm4_config.c', 'tcc_cm4_aes.c'))
 system_ss.add(when: 'CONFIG_MALI_G51', if_true: files('mali_g51.c'))
+if host_os == 'darwin' and host_machine.cpu_family() == 'aarch64'
+  system_ss.add(when: 'CONFIG_MALI_G51', if_true: [
+    files('mali-g51-metal.m'),
+    dependency('appleframeworks', modules: ['Foundation', 'Metal']),
+  ])
+endif
 
 system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
 
