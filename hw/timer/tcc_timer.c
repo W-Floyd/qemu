@@ -16,6 +16,11 @@
  * main-counter step and bit 31 is its latch, which a write of bit 31 clears.
  * Not modelled yet: the compare matches themselves and one-shot mode.
  *
+ * The region is lockless: a bootloader's delay loop polls MAIN_CNT
+ * continuously, and under the BQL every poll stalls the other vCPUs.
+ * Counter reads compute from the virtual clock without the BQL; every
+ * other access takes it.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -24,6 +29,8 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "qemu/atomic.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
@@ -43,7 +50,7 @@
 
 static uint32_t tcc_timer_period(TccTimerChannel *c)
 {
-    return (c->cfg & CFG_PSCL_MASK) + 1;
+    return (qatomic_read(&c->cfg) & CFG_PSCL_MASK) + 1;
 }
 
 /* Raw timer-clock ticks since the channel was started. */
@@ -51,18 +58,20 @@ static uint64_t tcc_timer_raw(TccTimerState *s, TccTimerChannel *c)
 {
     uint64_t ns;
 
-    if (!(c->cfg & CFG_CNT_EN)) {
-        return c->frozen;
+    if (!(qatomic_read(&c->cfg) & CFG_CNT_EN)) {
+        return qatomic_read(&c->frozen);
     }
-    ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - c->start_ns;
-    return c->frozen + muldiv64(ns, s->clock_hz, NANOSECONDS_PER_SECOND);
+    ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - qatomic_read(&c->start_ns);
+    return qatomic_read(&c->frozen) +
+           muldiv64(ns, s->clock_hz, NANOSECONDS_PER_SECOND);
 }
 
 static uint32_t tcc_timer_count(TccTimerState *s, TccTimerChannel *c)
 {
     uint64_t t = tcc_timer_raw(s, c) / tcc_timer_period(c);
+    uint32_t lvd = qatomic_read(&c->lvd);
 
-    return c->lvd ? t % ((uint64_t)c->lvd + 1) : (uint32_t)t;
+    return lvd ? t % ((uint64_t)lvd + 1) : (uint32_t)t;
 }
 
 static void tcc_timer_update_irq(TccTimerState *s, TccTimerChannel *c)
@@ -116,6 +125,14 @@ static uint64_t tcc_timer_read(void *opaque, hwaddr addr, unsigned size)
     TccTimerState *s = opaque;
     TccTimerChannel *c = &s->ch[addr / TCC_TIMER_STRIDE];
 
+    switch (addr % TCC_TIMER_STRIDE) {
+    case A_PSCL_CNT:
+        return tcc_timer_raw(s, c) % tcc_timer_period(c);
+    case A_MAIN_CNT:
+        return tcc_timer_count(s, c);
+    }
+
+    BQL_LOCK_GUARD();
     tcc_timer_settle(s, c);
     switch (addr % TCC_TIMER_STRIDE) {
     case A_OP_EN_CFG:
@@ -126,10 +143,6 @@ static uint64_t tcc_timer_read(void *opaque, hwaddr addr, unsigned size)
         return c->cmp[0];
     case A_CMP_VALUE1:
         return c->cmp[1];
-    case A_PSCL_CNT:
-        return tcc_timer_raw(s, c) % tcc_timer_period(c);
-    case A_MAIN_CNT:
-        return tcc_timer_count(s, c);
     case A_IRQ_CTRL:
         return tcc_timer_irq_status(c);
     default:
@@ -143,20 +156,21 @@ static void tcc_timer_write(void *opaque, hwaddr addr, uint64_t val,
     TccTimerState *s = opaque;
     TccTimerChannel *c = &s->ch[addr / TCC_TIMER_STRIDE];
 
+    BQL_LOCK_GUARD();
     tcc_timer_settle(s, c);
     switch (addr % TCC_TIMER_STRIDE) {
     case A_OP_EN_CFG:
         if ((val & CFG_CNT_EN) && !(c->cfg & CFG_CNT_EN)) {
-            c->frozen = 0;          /* starts from zero */
-            c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            qatomic_set(&c->frozen, 0);         /* starts from zero */
+            qatomic_set(&c->start_ns, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         } else if (!(val & CFG_CNT_EN) && (c->cfg & CFG_CNT_EN)) {
-            c->frozen = tcc_timer_raw(s, c);
+            qatomic_set(&c->frozen, tcc_timer_raw(s, c));
         }
-        c->cfg = val;
+        qatomic_set(&c->cfg, val);
         tcc_timer_arm(s, c);
         break;
     case A_MAIN_CNT_LVD:
-        c->lvd = val;
+        qatomic_set(&c->lvd, val);
         break;
     case A_CMP_VALUE0:
         c->cmp[0] = val;
@@ -220,6 +234,7 @@ static void tcc_timer_init(Object *obj)
 
     memory_region_init_io(&s->mmio, obj, &tcc_timer_ops, s, TYPE_TCC_TIMER,
                           TCC_TIMER_STRIDE * TCC_TIMER_CHANNELS);
+    memory_region_enable_lockless_io(&s->mmio);
     for (i = 0; i < TCC_TIMER_CHANNELS; i++) {
         s->ch[i].owner = s;
         s->ch[i].index = i;
