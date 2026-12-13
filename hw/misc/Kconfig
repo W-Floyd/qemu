@@ -372,3 +372,7 @@ config TCC_JPU
 
 config TCC_CM4
     bool
+
+config SPI_SWITCH_MONITOR
+    bool
+    select SSI
