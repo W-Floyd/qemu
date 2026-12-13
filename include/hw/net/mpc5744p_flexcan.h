@@ -21,6 +21,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PFlexCANState, MPC5744P_FLEXCAN)
 #define MPC5744P_FLEXCAN_MMIO_SIZE  0x4000
 #define MPC5744P_FLEXCAN_NUM_MB     64
 #define MPC5744P_FLEXCAN_NUM_REGS   (0x980 / 4)
+/* Frames from the bus backend waiting for their turn on the bus */
+#define MPC5744P_FLEXCAN_RX_QUEUE   64
 
 /*
  * Interrupt outputs, in the order of the INTC vectors of one module
@@ -51,6 +53,16 @@ struct MPC5744PFlexCANState {
 
     /* Registers as 32-bit words, indexed by offset / 4 */
     uint32_t regs[MPC5744P_FLEXCAN_NUM_REGS];
+
+    /*
+     * Reception paced at the bus's rate: frames the backend hands over at
+     * once go on the bus one after another, each received when it ends.
+     */
+    QEMUTimer *bus_timer;
+    qemu_can_frame rx_queue[MPC5744P_FLEXCAN_RX_QUEUE];
+    uint32_t rx_head;
+    uint32_t rx_len;
+    int64_t bus_free;   /* QEMU_CLOCK_VIRTUAL ns: when the last queued frame ends */
 };
 
 #endif
