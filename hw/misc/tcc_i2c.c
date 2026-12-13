@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Ported from a model published under the same licence; its register
  * knowledge is kept intact. */
-/* Eight I2C masters at 0x16300000 + n * 0x10000, no slaves on any bus, so
- * every transfer completes synchronously and NACKs. Per the vendor i2c.c
- * CMD[7:4] self-clears on completion; SR bit 7 is RXACK, bit 1 TIP and
- * bit 0 the pending interrupt. Four GIC lines are shared, bus n driving
- * line n % 4, raised while the control register's interrupt enable (bit 6)
- * and SR bit 0 are both set.
+/* Eight I2C masters at 0x16300000 + n * 0x10000, each driving its own I2C
+ * bus ("i2c.0" .. "i2c.7"). Per the vendor i2c.c a byte transfer is CMD
+ * (+0x0c): STA (bit 7) sends a start and TXR as the address byte, WR (4)
+ * sends TXR, RD (5) receives into RXR answering ACK (bit 3) as a NACK, and
+ * STO (6) ends the transfer; IACK (0) clears the interrupt. Each completes
+ * synchronously: CMD[7:4] self-clear and SR reports RXACK (bit 7, set when
+ * the slave did not acknowledge) with the interrupt pending (bit 0). An
+ * address no slave claims NACKs, and is logged under -d unimp. Four GIC
+ * lines are shared, bus n driving line n % 4, raised while the control
+ * register's interrupt enable (bit 6) and SR bit 0 are both set.
  *
  * i2c-tcc.c reads TR1 at +0x24 even though the device tree gives resource 0
  * a size of 0x1c; page rounding makes that land inside the mapping, so TR1
@@ -17,6 +21,8 @@
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "hw/i2c/i2c.h"
+#include "qemu/log.h"
 #include "migration/vmstate.h"
 #include "qemu/module.h"
 #include "qom/object.h"
@@ -43,6 +49,8 @@ struct TccI2C {
     uint32_t tr1_words[TCC_I2C_BUSES];
     uint32_t port_words[4];
     qemu_irq irq[TCC_I2C_IRQS];
+    I2CBus *bus[TCC_I2C_BUSES];
+    bool active[TCC_I2C_BUSES];
 };
 
 static uint64_t storage_read(void *opaque, hwaddr offset, unsigned size)
@@ -93,18 +101,44 @@ static void controller_write(void *opaque, hwaddr offset, uint64_t value,
     uint32_t *words = &s->words[w->bus * TCC_I2C_WORDS];
 
     if (offset == 0x0c) {
-        /* No bus activity is claimed as an ACK: the transfer bits retire at
-         * once and the status register reports RXACK with the interrupt
-         * pending, which is what a transfer onto an empty bus looks like. */
+        I2CBus *bus = s->bus[w->bus];
+        bool nack = false;
+
         words[3] = value & 8;
         if (value & 1) {
             words[5] &= ~1u;
         }
-        if (value & 0xf0) {
-            words[5] = 0x81;
+        if (value & 0x80) {                         /* STA: address byte */
+            uint8_t addr = words[2] & 0xff;
+
+            nack = i2c_start_transfer(bus, addr >> 1, addr & 1) != 0;
+            s->active[w->bus] = !nack;
+            if (nack) {
+                qemu_log_mask(LOG_UNIMP, "tcc-i2c: bus %u: no slave at 0x%02x\n",
+                              w->bus, addr >> 1);
+            }
+        } else if (value & 0x10) {                  /* WR */
+            nack = !s->active[w->bus] || i2c_send(bus, words[2] & 0xff) != 0;
         }
-        if (value & 0x20) {
-            words[4] = 0xff;
+        if (value & 0x20) {                         /* RD */
+            if (s->active[w->bus]) {
+                words[4] = i2c_recv(bus);
+                if (value & 8) {
+                    i2c_nack(bus);
+                }
+            } else {
+                words[4] = 0xff;
+                nack = true;
+            }
+        }
+        if (value & 0x40) {                         /* STO */
+            if (s->active[w->bus]) {
+                i2c_end_transfer(bus);
+            }
+            s->active[w->bus] = false;
+        }
+        if (value & 0xf0) {
+            words[5] = (nack ? 0x80 : 0) | 1;
         }
     } else {
         words[offset / 4] = value;
@@ -128,6 +162,7 @@ static void tcc_i2c_reset(DeviceState *dev)
     memset(s->words, 0, sizeof(s->words));
     memset(s->tr1_words, 0, sizeof(s->tr1_words));
     memset(s->port_words, 0, sizeof(s->port_words));
+    memset(s->active, 0, sizeof(s->active));
     tcc_i2c_update_irq(s);
 }
 
@@ -139,13 +174,14 @@ static int tcc_i2c_post_load(void *opaque, int version)
 
 static const VMStateDescription tcc_i2c_vmstate = {
     .name = TYPE_TCC_I2C,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = tcc_i2c_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(words, TccI2C, TCC_I2C_BUSES * TCC_I2C_WORDS),
         VMSTATE_UINT32_ARRAY(tr1_words, TccI2C, TCC_I2C_BUSES),
         VMSTATE_UINT32_ARRAY(port_words, TccI2C, 4),
+        VMSTATE_BOOL_ARRAY_V(active, TccI2C, TCC_I2C_BUSES, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -173,6 +209,11 @@ static void tcc_i2c_init(Object *obj)
     for (unsigned i = 0; i < TCC_I2C_IRQS; i++) {
         sysbus_init_irq(sbd, &s->irq[i]);
     }
+    for (unsigned i = 0; i < TCC_I2C_BUSES; i++) {
+        g_autofree char *name = g_strdup_printf("i2c.%u", i);
+
+        s->bus[i] = i2c_init_bus(DEVICE(obj), name);
+    }
 }
 
 static void tcc_i2c_class_init(ObjectClass *oc, const void *data)
@@ -181,7 +222,7 @@ static void tcc_i2c_class_init(ObjectClass *oc, const void *data)
 
     device_class_set_legacy_reset(dc, tcc_i2c_reset);
     dc->vmsd = &tcc_i2c_vmstate;
-    dc->desc = "TCC803x I2C masters, no slaves attached";
+    dc->desc = "TCC803x I2C masters";
 }
 
 static const TypeInfo tcc_i2c_type = {

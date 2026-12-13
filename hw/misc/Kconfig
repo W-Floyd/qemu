@@ -355,6 +355,11 @@ config TCC_GPIO
 
 config TCC_I2C
     bool
+    select I2C
+
+config I2C_REGFILE16
+    bool
+    depends on I2C
 
 config MALI_G51
     bool
