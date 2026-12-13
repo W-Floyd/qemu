@@ -20,6 +20,8 @@
 #include "ui/console.h"
 #include "qemu/bswap.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "qemu/atomic.h"
 #endif
 
 #include "tcc-vioc-map.h"
@@ -1050,6 +1052,19 @@ static MemTxResult vioc_read(void *opaque, hwaddr addr, uint64_t *value,
 {
     TccVIOCState *s = opaque;
     uint32_t word = 0;
+
+    /*
+     * The region is lockless for RDMA status alone: the Cortex-M4's
+     * early-camera firmware polls it in a 128K-read timeout loop whenever it
+     * stops a layer, and under the BQL every poll stalls the other vCPUs.
+     * The word is only ever changed under the BQL.
+     */
+    if (size == 4 && addr >= 0x400 && addr < 0x1600 &&
+        (addr - 0x400) % 0x100 == 0x28) {
+        *value = qatomic_read(&s->r.rdma_words[(addr - 0x400) / 4]);
+        return MEMTX_OK;
+    }
+    BQL_LOCK_GUARD();
     if (!vioc_access(&s->r, addr, size, false, &word)) {
         qemu_log_mask(LOG_UNIMP, "tcc-vioc: unsupported read 0x%" HWADDR_PRIx "\n", addr);
         return MEMTX_ERROR;
@@ -1063,6 +1078,7 @@ static MemTxResult vioc_write(void *opaque, hwaddr addr, uint64_t value,
     TccVIOCState *s = opaque;
     uint32_t word = value;
     unsigned display = addr / 0x100;
+    BQL_LOCK_GUARD();
     unsigned offset = addr % 0x100;
     bool display_timing = display < 3 &&
                           (offset == 0 || (offset >= 0x08 && offset <= 0x18));
@@ -1273,6 +1289,7 @@ static void vioc_init(Object *obj)
 {
     TccVIOCState *s = TCC_VIOC(obj);
     memory_region_init_io(&s->backing, obj, &vioc_ops, s, "tcc.vioc-storage", 0x100210);
+    memory_region_enable_lockless_io(&s->backing);
     memory_region_init_alias(&s->regs, obj, "tcc.vioc", &s->backing, 0, 0x14300);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->regs);
     memory_region_init_alias(&s->outcfg, obj, "tcc.vioc-outcfg", &s->backing,
