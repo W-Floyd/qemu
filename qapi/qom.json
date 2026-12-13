@@ -311,6 +311,21 @@
             'canbus': 'str' } }
 
 ##
+# @CanHostChardevProperties:
+#     Properties for can-host-chardev objects (e200 fork only).
+#
+# @chardev: ID of the character device carrying the bus's frames, one
+#     per line in can-utils' compact form, both ways
+#
+# @canbus: object ID of the can-bus object to join
+#
+# Since: 11.2
+##
+{ 'struct': 'CanHostChardevProperties',
+  'data': { 'chardev': 'str',
+            'canbus': 'str' } }
+
+##
 # @ColoCompareProperties:
 #     Properties for colo-compare objects.
 #
@@ -1279,6 +1294,7 @@
     'authz-simple',
     'can-bus',
     'can-host-candump',
+    'can-host-chardev',
     { 'name': 'can-host-socketcan',
       'if': 'CONFIG_LINUX' },
     'colo-compare',
@@ -1359,6 +1375,7 @@
       'authz-pam':                  'AuthZPAMProperties',
       'authz-simple':               'AuthZSimpleProperties',
       'can-host-candump':           'CanHostCandumpProperties',
+      'can-host-chardev':           'CanHostChardevProperties',
       'can-host-socketcan':         { 'type': 'CanHostSocketcanProperties',
                                       'if': 'CONFIG_LINUX' },
       'colo-compare':               'ColoCompareProperties',
