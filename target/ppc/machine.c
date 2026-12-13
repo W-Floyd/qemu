@@ -148,7 +148,8 @@ static int cpu_pre_save(void *opaque)
     /* Used to retain migration compatibility for pre 6.0 for 601 machines. */
     env->hflags_compat_nmsr = 0;
 
-    if (tcg_enabled()) {
+    /* A core without a time base (the e200z0h) has no decrementer. */
+    if (tcg_enabled() && env->tb_env) {
         /*
          * TCG does not maintain the DECR spr (unlike KVM) so have to save
          * it here.
@@ -311,7 +312,9 @@ static int cpu_post_load(void *opaque, int version_id)
          * interrupt. This works for level-triggered decrementer. Edge
          * triggered types (including HDEC) would need to carry more state.
          */
-        cpu_ppc_store_decr(env, env->spr[SPR_DECR]);
+        if (env->tb_env) {
+            cpu_ppc_store_decr(env, env->spr[SPR_DECR]);
+        }
         pmu_mmcr01a_updated(env);
     }
 
