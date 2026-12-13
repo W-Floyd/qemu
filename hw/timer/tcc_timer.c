@@ -276,13 +276,33 @@ static const VMStateDescription vmstate_tcc_timer_channel = {
     },
 };
 
+static int tcc_timer_post_load(void *opaque, int version_id)
+{
+    TccTimerState *s = opaque;
+
+    /* No step deadlines in the stream: the next step from each count. */
+    if (version_id < 2) {
+        for (unsigned i = 0; i < TCC_TIMER_CHANNELS; i++) {
+            tcc_timer_arm(s, &s->ch[i]);
+        }
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_tcc_timer = {
     .name = TYPE_TCC_TIMER,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = tcc_timer_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(ch, TccTimerState, TCC_TIMER_CHANNELS, 1,
                              vmstate_tcc_timer_channel, TccTimerChannel),
+        VMSTATE_TIMER_PTR_V(ch[0].tick, TccTimerState, 2),
+        VMSTATE_TIMER_PTR_V(ch[1].tick, TccTimerState, 2),
+        VMSTATE_TIMER_PTR_V(ch[2].tick, TccTimerState, 2),
+        VMSTATE_TIMER_PTR_V(ch[3].tick, TccTimerState, 2),
+        VMSTATE_TIMER_PTR_V(ch[4].tick, TccTimerState, 2),
+        VMSTATE_TIMER_PTR_V(ch[5].tick, TccTimerState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

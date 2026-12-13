@@ -247,8 +247,15 @@ static int channels_post_load(void *opaque, int version_id)
     TccTimerChannels *s = opaque;
     unsigned i;
     for (i = 0; i < 6; i++) {
-        if (version_id < 4) {
+        if (version_id < 6) {
+            /* No deadline in the stream: start a period from now. */
+            uint64_t period = period_ns(s, i);
+
             timer_del(s->expiry[i]);
+            if (period) {
+                timer_mod(s->expiry[i],
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period);
+            }
         }
         update_irq(s, i);
     }
@@ -266,15 +273,16 @@ static int channels_post_load(void *opaque, int version_id)
 
 static const VMStateDescription channels_vmstate = {
     .name = TYPE_TCC_TIMER_CHANNELS_DEV,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 1,
     .post_load = channels_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(channels, TccTimerChannels, 24),
         VMSTATE_UINT32(tireq, TccTimerChannels),
         VMSTATE_UINT32_ARRAY_V(watchdog, TccTimerChannels, 3, 2),
-        /* The expiry timers are rebuilt from the registers on load. */
         VMSTATE_TIMER_PTR_V(watchdog_expiry, TccTimerChannels, 5),
+        VMSTATE_ARRAY_OF_POINTER(expiry, TccTimerChannels, 6, 6,
+                                 vmstate_info_timer, QEMUTimer),
         VMSTATE_END_OF_LIST()
     },
 };
