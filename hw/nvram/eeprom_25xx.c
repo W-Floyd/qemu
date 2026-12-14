@@ -25,6 +25,11 @@
  * way writes then last as long as the machine, and in its snapshots: a
  * writable raw drive, which cannot take snapshots, would stop savevm.
  *
+ * "contents" is the whole array as hex, read and written while the machine
+ * runs (qom-get, qom-set): a programmer's view of the part. A write goes to
+ * the drive as a write instruction does; firmware that cached what it read
+ * sees it once it reads again.
+ *
  * Copyright (c) 2026 the e200 fork authors.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -34,6 +39,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "hw/ssi/ssi.h"
 #include "hw/core/qdev-properties.h"
@@ -190,6 +196,47 @@ static void ee25_realize(SSIPeripheral *dev, Error **errp)
     }
 }
 
+static char *ee25_get_contents(Object *obj, Error **errp)
+{
+    EEPROM25xxState *s = EEPROM_25XX(obj);
+
+    if (!s->mem) {
+        error_setg(errp, "%s: not realized", TYPE_EEPROM_25XX);
+        return NULL;
+    }
+    return g_string_free(qemu_hexdump_line(NULL, s->mem, s->size, 0, 0),
+                         false);
+}
+
+static void ee25_set_contents(Object *obj, const char *value, Error **errp)
+{
+    EEPROM25xxState *s = EEPROM_25XX(obj);
+    size_t len = strlen(value);
+    uint32_t i;
+
+    if (!s->mem) {
+        error_setg(errp, "%s: not realized", TYPE_EEPROM_25XX);
+        return;
+    }
+    if (len != 2 * s->size) {
+        error_setg(errp, "%s: contents are %u bytes as hex, not %zu digits",
+                   TYPE_EEPROM_25XX, s->size, len);
+        return;
+    }
+    for (i = 0; i < 2 * s->size; i++) {
+        if (!g_ascii_isxdigit(value[i])) {
+            error_setg(errp, "%s: contents are hex", TYPE_EEPROM_25XX);
+            return;
+        }
+    }
+    for (i = 0; i < s->size; i++) {
+        s->mem[i] = g_ascii_xdigit_value(value[2 * i]) << 4 |
+                    g_ascii_xdigit_value(value[2 * i + 1]);
+    }
+    trace_eeprom_25xx_contents_set();
+    ee25_sync(s);
+}
+
 /* The array is the loaded machine's: the drive follows it */
 static int ee25_post_load(void *opaque, int version_id)
 {
@@ -234,6 +281,8 @@ static void ee25_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &ee25_vmstate;
     dc->desc = "25xx-series SPI serial EEPROM";
     device_class_set_props(dc, ee25_properties);
+    object_class_property_add_str(oc, "contents", ee25_get_contents,
+                                  ee25_set_contents);
 }
 
 static const TypeInfo ee25_info = {

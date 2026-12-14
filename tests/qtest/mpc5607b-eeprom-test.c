@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define DSPI4       0xFFFA0000
 #define MCR         (DSPI4 + 0x00)
@@ -150,6 +151,48 @@ static void test_drive(gconstpointer ro)
     unlink(path);
 }
 
+/* "contents": the array as hex, read and written while the machine runs */
+static void test_contents(void)
+{
+    QTestState *qts = start(NULL, false);
+    g_autofree char *hex = NULL;
+    GString *set = g_string_new(NULL);
+    uint8_t buf[2];
+    QDict *rsp;
+    int i;
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/spi-eeprom', "
+                    "'property': 'contents' } }");
+    hex = g_strdup(qdict_get_str(rsp, "return"));
+    qobject_unref(rsp);
+    g_assert_cmpuint(strlen(hex), ==, 2 * EE_SIZE);
+    g_assert(g_str_has_prefix(hex, "ffff"));
+
+    for (i = 0; i < EE_SIZE; i++) {
+        g_string_append(set, i == 0x123 ? "5a" : "00");
+    }
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                    "{ 'path': '/machine/spi-eeprom', 'property': 'contents', "
+                    "'value': %s } }", set->str);
+    g_assert(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    read_at(qts, 0x0122, buf, 2);
+    g_assert_cmphex(buf[0], ==, 0x00);
+    g_assert_cmphex(buf[1], ==, 0x5a);
+
+    /* Not the array's size: refused, the array kept */
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                    "{ 'path': '/machine/spi-eeprom', 'property': 'contents', "
+                    "'value': 'ff' } }");
+    g_assert(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+    read_at(qts, 0x0123, buf, 1);
+    g_assert_cmphex(buf[0], ==, 0x5a);
+    g_string_free(set, true);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -157,5 +200,6 @@ int main(int argc, char **argv)
     qtest_add_data_func("/mpc5607b-eeprom/drive", (void *)false, test_drive);
     qtest_add_data_func("/mpc5607b-eeprom/drive-read-only", (void *)true,
                         test_drive);
+    qtest_add_func("/mpc5607b-eeprom/contents", test_contents);
     return g_test_run();
 }
