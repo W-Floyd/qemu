@@ -6,3 +6,8 @@ npcm7xx_adc_write(const char *id, uint64_t offset, uint32_t value) "%s offset: 0
 
 aspeed_adc_engine_read(uint32_t engine_id, uint64_t addr, uint64_t value) "engine[%u] 0x%" PRIx64 " 0x%" PRIx64
 aspeed_adc_engine_write(uint32_t engine_id, uint64_t addr, uint64_t value) "engine[%u] 0x%" PRIx64 " 0x%" PRIx64
+
+# mpc5607b_adc.c
+mpc5607b_adc_write(const char *id, uint64_t offset, uint64_t value, unsigned size) "%s offset 0x%03" PRIx64 " value 0x%" PRIx64 " size %u"
+mpc5607b_adc_chain(const char *id, const char *mode, uint32_t precision, uint32_t standard, uint32_t external) "%s %s chain of 0x%04x 0x%08x 0x%08x"
+mpc5607b_adc_cdr_read(const char *id, unsigned ch, uint32_t value) "%s CDR%u 0x%08x"

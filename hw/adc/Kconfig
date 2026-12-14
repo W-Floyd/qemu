@@ -3,3 +3,6 @@ config STM32F2XX_ADC
 
 config MPC5744P_ADC
     bool
+
+config MPC5607B_ADC
+    bool
