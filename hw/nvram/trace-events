@@ -22,3 +22,8 @@ fw_cfg_add_i64(uint16_t key_value, const char *key_name, uint64_t value) "key 0x
 # mac_nvram.c
 macio_nvram_read(uint32_t addr, uint8_t val) "read addr=0x%04"PRIx32" val=0x%02x"
 macio_nvram_write(uint32_t addr, uint8_t val) "write addr=0x%04"PRIx32" val=0x%02x"
+
+# eeprom_25xx.c
+eeprom_25xx_instruction(uint8_t ins, uint8_t sr) "instruction 0x%02x, status 0x%02x"
+eeprom_25xx_address(uint8_t ins, uint32_t addr) "instruction 0x%02x at 0x%04x"
+eeprom_25xx_written(uint32_t next) "write ends before 0x%04x"
