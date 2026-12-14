@@ -213,6 +213,9 @@ static bool fc_rx(MPC5744PFlexCANState *s, const qemu_can_frame *f, int skip)
 
     mb = fc_mb(s, target);
     code = (mb[0] & CS_CODE_MASK) >> CS_CODE_SHIFT;
+    if (code != CODE_RX_EMPTY) {
+        trace_mpc5744p_flexcan_rx_overrun(target, f->can_id, mb[1]);
+    }
     code = code == CODE_RX_EMPTY ? CODE_RX_FULL : CODE_RX_OVERRUN;
     mb[0] = (code << CS_CODE_SHIFT) | (ext ? CS_IDE | CS_SRR : 0) |
             (f->can_id & QEMU_CAN_RTR_FLAG ? CS_RTR : 0) |
@@ -391,6 +394,15 @@ static void fc_write32(MPC5744PFlexCANState *s, hwaddr addr, uint32_t val)
         s->regs[R(addr)] &= ~val;
         break;
     default:
+        if (addr >= A_MB && addr < A_MB_END && (addr & 0xc) == 0) {
+            uint32_t was = (s->regs[R(addr)] & CS_CODE_MASK) >> CS_CODE_SHIFT;
+
+            if ((was == CODE_RX_FULL || was == CODE_RX_OVERRUN) &&
+                (val & CS_CODE_MASK) >> CS_CODE_SHIFT == CODE_RX_EMPTY) {
+                trace_mpc5744p_flexcan_mb_freed((addr - A_MB) / 16,
+                                                was == CODE_RX_OVERRUN);
+            }
+        }
         s->regs[R(addr)] = val;
         if (addr >= A_MB && addr < A_MB_END && (addr & 0xc) == 0 &&
             (val & CS_CODE_MASK) >> CS_CODE_SHIFT == CODE_TX_DATA) {
