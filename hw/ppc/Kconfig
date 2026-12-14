@@ -213,6 +213,7 @@ config MPC5607B
     select MPC57XX_DSPI
     select MPC5744P_FLEXCAN
     select SPI_SWITCH_MONITOR
+    select EEPROM_25XX
     select OR_IRQ
     select UNIMP
 

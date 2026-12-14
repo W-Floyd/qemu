@@ -9,7 +9,7 @@
  *
  * Modelled: INTC (mpc5607b-intc), PIT (8 channels, the MPC5744P model),
  * LINFlex_0-7 (the MPC5744P LINFlexD model without FIFO mode, the same
- * UART-mode layout), DSPI_0 (the MPC57xx DSPI) and FlexCAN_0-2 (the
+ * UART-mode layout), DSPI_0/4 (the MPC57xx DSPI) and FlexCAN_0-2 (the
  * MPC5744P FlexCAN: the same 64 buffers and groups, except that buffers
  * 32-63 share one vector here). The rest of the two peripheral windows is
  * unimplemented-device slots: reads return 0, accesses are logged with
@@ -17,8 +17,11 @@
  *
  * Board: a switch monitor (spi-switch-monitor) on DSPI_0 PCS0, its input
  * word set by "switches" and, while running, by qom-set on
- * /machine/switch-monitor's "inputs". "canbus0" to "canbus2" put FlexCAN_0-2
- * on -object can-bus buses.
+ * /machine/switch-monitor's "inputs". A 32 KiB SPI EEPROM (eeprom-25xx,
+ * 16-bit addresses, 64-byte pages) on DSPI_4 PCS0, its contents from
+ * -drive if=mtd,format=raw (index 0), else blank: the firmware's variant
+ * record and event log. "canbus0" to "canbus2" put FlexCAN_0-2 on
+ * -object can-bus buses.
  *
  * Boot (MPC5607BRM 4.3.5, BAM): the first of the boot sectors at 0x0,
  * 0x4000, 0x10000, 0x1C000, 0x20000 and 0x30000 whose RCHW BOOT_ID is
@@ -38,6 +41,9 @@
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
 #include "hw/core/sysbus.h"
 #include "hw/char/mpc5744p_linflexd.h"
 #include "hw/core/clock.h"
@@ -73,6 +79,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5607BMachineState, MPC5607B_MACHINE)
 #define NUM_LINFLEX     8
 #define DSPI0_BASE      0xFFF90000
 #define DSPI0_IRQ       74              /* TFUF/RFOF, EOQF, TFFF, TCF, RFDF */
+#define DSPI4_BASE      0xFFFA0000
+#define DSPI4_IRQ       211
+#define EEPROM_SIZE     (32 * KiB)
 #define SPI_CLOCK_HZ    64000000
 #define FLEXCAN_BASE    0xFFFC0000
 #define NUM_FLEXCAN     3
@@ -100,7 +109,7 @@ struct MPC5607BMachineState {
     MPC5607BINTCState intc;
     MPC5744PPITState pit;
     MPC5744PLinFlexDState linflex[NUM_LINFLEX];
-    MPC57xxDSPIState dspi0;
+    MPC57xxDSPIState dspi0, dspi4;
     MPC5744PFlexCANState flexcan[NUM_FLEXCAN];
     OrIRQState flexcan_hi[NUM_FLEXCAN];     /* buffers 32-63 */
     Clock *spi_clk;
@@ -242,6 +251,28 @@ static void mpc5607b_init(MachineState *machine)
                              &error_fatal);
     /* On PCS0: the DSPI selects SSI peripherals by their cs_index */
     ssi_realize_and_unref(s->swmon, s->dspi0.ssi, &error_fatal);
+
+    object_initialize_child(OBJECT(s), "dspi_4", &s->dspi4, TYPE_MPC57XX_DSPI);
+    qdev_prop_set_uint8(DEVICE(&s->dspi4), "num-pcs", 8);
+    qdev_connect_clock_in(DEVICE(&s->dspi4), "clk", s->spi_clk);
+    sysbus_realize(SYS_BUS_DEVICE(&s->dspi4), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->dspi4), 0, DSPI4_BASE);
+    for (i = 0; i < MPC57XX_DSPI_NUM_IRQS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->dspi4), i,
+                           intc_in(s, DSPI4_IRQ + i));
+    }
+    {
+        DeviceState *ee = qdev_new("eeprom-25xx");
+        DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
+
+        object_property_add_child(OBJECT(s), "spi-eeprom", OBJECT(ee));
+        qdev_prop_set_uint32(ee, "size", EEPROM_SIZE);
+        if (dinfo) {
+            qdev_prop_set_drive_err(ee, "drive", blk_by_legacy_dinfo(dinfo),
+                                    &error_fatal);
+        }
+        ssi_realize_and_unref(ee, s->dspi4.ssi, &error_fatal);
+    }
 
     for (i = 0; i < NUM_FLEXCAN; i++) {
         g_autofree char *name = g_strdup_printf("flexcan_%d", i);

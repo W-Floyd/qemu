@@ -196,6 +196,8 @@ qtests_ppc = \
      'mpc5744p-adc-test', 'mpc5744p-siul2-test', 'devkit-mpc5744p-test',                       \
      'devkit-mpc5744p-sil-test', 'mpc5744p-flexpwm-test',                                     \
      'mpc5744p-dspi-test', 'devkit-mpc5744p-bus-test'] : []) +                                    \
+  (config_all_devices.has_key('CONFIG_MPC5607B') ?                                                 \
+    ['mpc5607b-eeprom-test'] : []) +                                                               \
   (config_all_devices.has_key('CONFIG_DEVKIT_MPC5748G') ?                                          \
     ['devkit-mpc5748g-test'] : []) +                                                               \
   ['boot-order-test']
