@@ -57,6 +57,8 @@
 #define TX_INACTIVE 0x8
 #define TX_DATA     0xc
 #define STD(id)     ((uint32_t)(id) << 18)
+/* Longer than any frame at the model's 500 kbit/s */
+#define FRAME_NS    1000000
 
 /*
  * The pins of CAN_0 and CAN_1 (MPC5744PRM Table 4-7): CAN0 TXD on PB0
@@ -134,7 +136,13 @@ static void wr(QTestState *qts, uint32_t can, uint32_t reg, uint32_t val)
     qtest_writel(qts, can + reg, val);
 }
 
-/* Send from buffer @mb of @can */
+/* Let what was sent cross the bus */
+static void bus_pass(QTestState *qts)
+{
+    qtest_clock_step(qts, FRAME_NS);
+}
+
+/* Send from buffer @mb of @can, and let the frame cross the bus */
 static void can_send(QTestState *qts, uint32_t can, int mb, uint32_t cs_flags,
                  uint32_t id, int dlc, uint32_t d0, uint32_t d1)
 {
@@ -142,6 +150,7 @@ static void can_send(QTestState *qts, uint32_t can, int mb, uint32_t cs_flags,
     wr(qts, can, MB_D0(mb), d0);
     wr(qts, can, MB_D1(mb), d1);
     wr(qts, can, MB_CS(mb), CS(TX_DATA, dlc) | cs_flags);
+    bus_pass(qts);
 }
 
 static void test_modes(void)
@@ -338,6 +347,7 @@ static void test_send_after_freeze(void)
     g_assert_cmphex(rd(qts, CAN1, IFLAG1), ==, 0);
 
     wr(qts, CAN0, MCR, MCR_RUN);
+    bus_pass(qts);
     g_assert_cmphex(CODE(rd(qts, CAN0, MB_CS(2))), ==, TX_INACTIVE);
     g_assert_cmphex(rd(qts, CAN0, IFLAG1), ==, 1 << 2);
     g_assert_cmphex(rd(qts, CAN1, IFLAG1), ==, 1 << 4);
@@ -526,6 +536,7 @@ static void test_byte_writes(void)
         qtest_writeb(qts, CAN0 + MB_D0(1) + i, 0xA0 + i);
     }
     wr(qts, CAN0, MB_CS(1), CS(TX_DATA, 8));
+    bus_pass(qts);
     g_assert_cmphex(rd(qts, CAN1, MB_D0(4)), ==, 0xA0A1A2A3);
     g_assert_cmphex(rd(qts, CAN1, MB_D1(4)), ==, 0xA4A5A6A7);
     qtest_quit(qts);
