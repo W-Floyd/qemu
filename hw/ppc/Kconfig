@@ -208,6 +208,7 @@ config MPC5607B
     default y
     depends on PPC
     select MPC5607B_INTC
+    select MPC5607B_ADC
     select MPC5744P_PIT
     select MPC5744P_LINFLEXD
     select MPC57XX_DSPI

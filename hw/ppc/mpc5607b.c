@@ -9,11 +9,13 @@
  *
  * Modelled: INTC (mpc5607b-intc), PIT (8 channels, the MPC5744P model),
  * LINFlex_0-7 (the MPC5744P LINFlexD model without FIFO mode, the same
- * UART-mode layout), DSPI_0/4 (the MPC57xx DSPI) and FlexCAN_0-2 (the
+ * UART-mode layout), DSPI_0/4 (the MPC57xx DSPI), FlexCAN_0-2 (the
  * MPC5744P FlexCAN: the same 64 buffers and groups, except that buffers
- * 32-63 share one vector here). The rest of the two peripheral windows is
- * unimplemented-device slots: reads return 0, accesses are logged with
- * -d unimp.
+ * 32-63 share one vector here) and ADC_0/1 (mpc5607b-adc: 10-bit with
+ * channels 0-15, 32-59 and 64-95, and 12-bit with 0-15 and 32-39; their
+ * ADC_WD vectors stay unconnected). The rest of the two peripheral
+ * windows is unimplemented-device slots: reads return 0, accesses are
+ * logged with -d unimp.
  *
  * Board: a switch monitor (spi-switch-monitor) on DSPI_0 PCS0, its input
  * word set by "switches" and, while running, by qom-set on
@@ -21,7 +23,11 @@
  * 16-bit addresses, 64-byte pages) on DSPI_4 PCS0, its contents from
  * -drive if=mtd,format=raw (index 0), else blank: the firmware's variant
  * record and event log. "canbus0" to "canbus2" put FlexCAN_0-2 on
- * -object can-bus buses.
+ * -object can-bus buses. The analog inputs are /machine/adc_0 and
+ * /machine/adc_1's "input[n]", raw results that qom-set changes while
+ * running; "adc0" and "adc1" set them at start, as colon-separated
+ * CH=HEX (decimal channel, hex result: at most 3ff on ADC_0, fff on
+ * ADC_1). Inputs not set read 0.
  *
  * Boot (MPC5607BRM 4.3.5, BAM): the first of the boot sectors at 0x0,
  * 0x4000, 0x10000, 0x1C000, 0x20000 and 0x30000 whose RCHW BOOT_ID is
@@ -34,9 +40,13 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/ctype.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "qapi/qapi-builtin-type-infos.h"
+#include "qapi/visitor.h"
 #include "cpu.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
@@ -45,6 +55,7 @@
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "hw/core/sysbus.h"
+#include "hw/adc/mpc5607b_adc.h"
 #include "hw/char/mpc5744p_linflexd.h"
 #include "hw/core/clock.h"
 #include "hw/core/qdev-clock.h"
@@ -85,6 +96,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5607BMachineState, MPC5607B_MACHINE)
 #define SPI_CLOCK_HZ    64000000
 #define FLEXCAN_BASE    0xFFFC0000
 #define NUM_FLEXCAN     3
+#define ADC_BASE        0xFFE00000      /* ADC_0; ADC_1 at +0x4000 */
+#define NUM_ADC         2
 
 #define WIN_LO_BASE     0xC3F80000      /* flash config .. PIT */
 #define WIN_LO_SIZE     0x80000
@@ -100,6 +113,8 @@ static const int linflex_rx_irq[NUM_LINFLEX] = {
 };
 /* ESR[ERR_INT], then bus off and warnings; buffers 0-3 at +3 to 32-63 at +8 */
 static const int flexcan_irq[NUM_FLEXCAN] = { 65, 85, 105 };
+/* ADC_EOC (MPC5607BRM Table 18-10) */
+static const int adc_irq[NUM_ADC] = { 62, 82 };
 
 struct MPC5607BMachineState {
     MachineState parent_obj;
@@ -111,11 +126,13 @@ struct MPC5607BMachineState {
     MPC5744PLinFlexDState linflex[NUM_LINFLEX];
     MPC57xxDSPIState dspi0, dspi4;
     MPC5744PFlexCANState flexcan[NUM_FLEXCAN];
+    MPC5607BADCState adc[NUM_ADC];
     OrIRQState flexcan_hi[NUM_FLEXCAN];     /* buffers 32-63 */
     Clock *spi_clk;
     DeviceState *swmon;
     CanBusState *canbus[NUM_FLEXCAN];
     uint32_t switches;
+    char *adc_inputs[NUM_ADC];
 
     uint32_t start;
     bool have_start;
@@ -137,6 +154,36 @@ static void mpc5607b_reset(void *opaque)
         cs->halted = 0;
     } else {
         cs->halted = 1;
+    }
+}
+
+/* "CH=HEX:CH=HEX" into @adc's inputs */
+static void mpc5607b_set_adc_inputs(Object *adc, const char *prop,
+                                    const char *str)
+{
+    g_auto(GStrv) items = g_strsplit(str, ":", -1);
+    int i;
+
+    for (i = 0; items[i]; i++) {
+        g_autofree char *name = NULL;
+        Error *err = NULL;
+        unsigned long ch, val;
+        const char *end;
+
+        if (!*items[i]) {
+            continue;
+        }
+        if (qemu_strtoul(items[i], &end, 10, &ch) || *end != '=' ||
+            !qemu_isxdigit(end[1]) || qemu_strtoul(end + 1, NULL, 16, &val)) {
+            error_report("mpc5607b: %s: want CH=HEX, got '%s'", prop,
+                         items[i]);
+            exit(1);
+        }
+        name = g_strdup_printf("input[%lu]", ch);
+        if (!object_property_set_uint(adc, name, val, &err)) {
+            error_reportf_err(err, "mpc5607b: %s: ", prop);
+            exit(1);
+        }
     }
 }
 
@@ -307,12 +354,57 @@ static void mpc5607b_init(MachineState *machine)
         }
     }
 
+    for (i = 0; i < NUM_ADC; i++) {
+        g_autofree char *name = g_strdup_printf("adc_%d", i);
+        g_autofree char *prop = g_strdup_printf("adc%d", i);
+        DeviceState *dev;
+
+        object_initialize_child(OBJECT(s), name, &s->adc[i],
+                                TYPE_MPC5607B_ADC);
+        dev = DEVICE(&s->adc[i]);
+        qdev_prop_set_uint32(dev, "clock-frequency", PIT_CLOCK_HZ);
+        /* Figure 28-1 */
+        qdev_prop_set_uint8(dev, "resolution", i ? 12 : 10);
+        qdev_prop_set_uint8(dev, "num-standard", i ? 8 : 28);
+        qdev_prop_set_uint8(dev, "num-external", i ? 0 : 32);
+        qdev_prop_set_uint8(dev, "num-thresholds", i ? 3 : 6);
+        sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, ADC_BASE + i * 0x4000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, intc_in(s, adc_irq[i]));
+        if (s->adc_inputs[i]) {
+            mpc5607b_set_adc_inputs(OBJECT(dev), prop, s->adc_inputs[i]);
+        }
+    }
+
     if (machine->firmware) {
         mpc5607b_load_flash(s, machine->firmware);
     } else {
         warn_report("mpc5607b: no -bios image; the core stays halted");
     }
     qemu_register_reset(mpc5607b_reset, s);
+}
+
+static void mpc5607b_get_adc_inputs(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    MPC5607BMachineState *s = MPC5607B_MACHINE(obj);
+    char *str = s->adc_inputs[(uintptr_t)opaque];
+
+    visit_type_str(v, name, &str, errp);
+}
+
+static void mpc5607b_set_adc_inputs_prop(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    MPC5607BMachineState *s = MPC5607B_MACHINE(obj);
+    char *str;
+
+    if (visit_type_str(v, name, &str, errp)) {
+        g_free(s->adc_inputs[(uintptr_t)opaque]);
+        s->adc_inputs[(uintptr_t)opaque] = str;
+    }
 }
 
 static void mpc5607b_instance_init(Object *obj)
@@ -324,6 +416,16 @@ static void mpc5607b_instance_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "switches",
         "Switch monitor input word at reset (bits 24..1)");
+    for (i = 0; i < NUM_ADC; i++) {
+        g_autofree char *name = g_strdup_printf("adc%d", i);
+
+        object_property_add(obj, name, "str", &str_type_info,
+                            mpc5607b_get_adc_inputs,
+                            mpc5607b_set_adc_inputs_prop, NULL,
+                            (void *)(uintptr_t)i);
+        object_property_set_description(obj, name,
+            "ADC inputs at start: colon-separated CH=HEX raw results");
+    }
     for (i = 0; i < NUM_FLEXCAN; i++) {
         g_autofree char *name = g_strdup_printf("canbus%d", i);
 
