@@ -23,6 +23,7 @@
 #define CAN0        0xFFEC0000
 #define CAN1        0xFFEC4000
 #define MCR         0x00
+#define TIMER       0x08
 #define RXMGMASK    0x10
 #define RX14MASK    0x14
 #define IMASK1      0x28
@@ -223,12 +224,26 @@ static void test_transfer(void)
     g_assert_cmphex(qtest_readb(qts, CAN1 + MB_D0(4)), ==, 0x11);
     g_assert_cmphex(qtest_readb(qts, CAN1 + MB_D1(4) + 3), ==, 0x88);
 
-    /* A second frame before the buffer is read: overrun */
+    /* Read, and unlocked by the C/S read of buffer 5: still full */
     can_send(qts, CAN0, 0, 0, STD(0x123), 2, 0xAABB0000, 0);
     cs = rd(qts, CAN1, MB_CS(4));
-    g_assert_cmphex(CODE(cs), ==, RX_OVERRUN);
+    g_assert_cmphex(CODE(cs), ==, RX_FULL);
     g_assert_cmphex(DLC(cs), ==, 2);
     g_assert_cmphex(rd(qts, CAN1, MB_D0(4)), ==, 0xAABB0000);
+
+    /* Locked by that read: a frame waits until the timer is read */
+    can_send(qts, CAN0, 0, 0, STD(0x123), 3, 0xCCDDEE00, 0);
+    g_assert_cmphex(rd(qts, CAN1, MB_D0(4)), ==, 0xAABB0000);
+    rd(qts, CAN1, TIMER);
+    g_assert_cmphex(rd(qts, CAN1, MB_D0(4)), ==, 0xCCDDEE00);
+
+    /* A second frame before the buffer is read: overrun */
+    can_send(qts, CAN0, 0, 0, STD(0x123), 1, 0x99000000, 0);
+    cs = rd(qts, CAN1, MB_CS(4));
+    g_assert_cmphex(CODE(cs), ==, RX_OVERRUN);
+    g_assert_cmphex(DLC(cs), ==, 1);
+    g_assert_cmphex(rd(qts, CAN1, MB_D0(4)), ==, 0x99000000);
+    rd(qts, CAN1, TIMER);
 
     /* An identifier no buffer has is dropped */
     wr(qts, CAN1, IFLAG1, 1 << 4);
@@ -302,9 +317,19 @@ static void test_masks(void)
     wr(qts, CAN1, RXIMR(6), STD(0x700));
     wr(qts, CAN1, MB_ID(6), STD(0x300));
     wr(qts, CAN1, MB_CS(6), CS(RX_EMPTY, 0));
+    wr(qts, CAN1, RXIMR(7), STD(0x700));
+    wr(qts, CAN1, MB_ID(7), STD(0x300));
+    wr(qts, CAN1, MB_CS(7), CS(RX_EMPTY, 0));
     wr(qts, CAN1, MCR, MCR_RUN | MCR_IRMQ);
     can_send(qts, CAN0, 0, 0, STD(0x3FF), 0, 0, 0);
     g_assert_cmphex(rd(qts, CAN1, IFLAG1), ==, 1 << 6);
+
+    /* Unread buffers queue: the next goes on, the last match overruns */
+    can_send(qts, CAN0, 0, 0, STD(0x3FF), 0, 0, 0);
+    g_assert_cmphex(rd(qts, CAN1, IFLAG1), ==, (1 << 6) | (1 << 7));
+    can_send(qts, CAN0, 0, 0, STD(0x3FF), 0, 0, 0);
+    g_assert_cmphex(CODE(rd(qts, CAN1, MB_CS(6))), ==, RX_FULL);
+    g_assert_cmphex(CODE(rd(qts, CAN1, MB_CS(7))), ==, RX_OVERRUN);
     qtest_quit(qts);
 }
 
@@ -512,6 +537,8 @@ static void test_pins(void)
     g_assert_cmphex(CODE(rd(qts, CAN0, MB_CS(0))), ==, TX_INACTIVE);
     g_assert_cmphex(rd(qts, CAN0, IFLAG1), ==, 1 << 0);
     g_assert_cmphex(CODE(rd(qts, CAN1, MB_CS(4))), ==, RX_EMPTY);
+    /* With MCR[IRMQ] = 0 that read locked the empty buffer */
+    rd(qts, CAN1, TIMER);
 
     mux_can1(qts, false, true);
     can_send(qts, CAN0, 0, 0, STD(0x123), 1, 0xA5000000, 0);

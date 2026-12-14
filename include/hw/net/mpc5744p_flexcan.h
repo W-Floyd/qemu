@@ -63,6 +63,18 @@ struct MPC5744PFlexCANState {
     uint32_t rx_head;
     uint32_t rx_len;
     int64_t bus_free;   /* QEMU_CLOCK_VIRTUAL ns: when the last queued frame ends */
+
+    /*
+     * Buffer locking (MPC5607BRM 25.5.7.3): the buffer whose C/S word was
+     * read last (-1: none), the buffers read and unlocked since a frame
+     * last went in, and the frame (with the buffer that sent it, or -1)
+     * waiting in the serial message buffer for the locked one.
+     */
+    int32_t locked;
+    uint64_t serviced;
+    bool smb_full;
+    int32_t smb_skip;
+    qemu_can_frame smb;
 };
 
 #endif
