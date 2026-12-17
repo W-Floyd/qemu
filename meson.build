@@ -1166,6 +1166,22 @@ if not get_option('pixman').auto() or have_system or have_tools
                       method: 'pkg-config')
 endif
 
+# The Mali-G51 model renders fragments through Vulkan compute when the loader
+# and glslc are present, otherwise through Metal on Apple Silicon hosts.
+have_mali_metal = host_os in ['darwin', 'ios'] and host_machine.cpu_family() == 'aarch64'
+mali_vulkan = not_found
+if have_system and not get_option('mali_vulkan').disabled()
+  mali_vulkan = dependency('vulkan', required: get_option('mali_vulkan'),
+                           method: 'pkg-config')
+endif
+glslc = find_program('glslc', required: false)
+if mali_vulkan.found() and not glslc.found()
+  if get_option('mali_vulkan').enabled()
+    error('mali_vulkan=enabled requires glslc to compile the shaders')
+  endif
+  mali_vulkan = not_found
+endif
+
 zlib = dependency('zlib', required: true)
 
 libaio = not_found
@@ -2276,6 +2292,9 @@ config_host_data = configuration_data()
 
 config_host_data.set('CONFIG_HMP', have_hmp)
 config_host_data.set('CONFIG_HAVE_RUST', have_rust)
+# At most one Mali-G51 fragment backend: Vulkan if found, else Metal.
+config_host_data.set('CONFIG_MALI_GPU_METAL', have_mali_metal and not mali_vulkan.found())
+config_host_data.set('CONFIG_MALI_GPU_VULKAN', mali_vulkan.found())
 audio_drivers_selected = []
 if have_system
   audio_drivers_available = {
@@ -3516,6 +3535,7 @@ run_command('chmod', 'a+x', run, check: true)
 
 hxtool = find_program('scripts/hxtool')
 shaderinclude = find_program('scripts/shaderinclude.py')
+glsltoc = find_program('scripts/glsltoc.py')
 qapi_gen = find_program('scripts/qapi-gen.py')
 qapi_gen_depends = [ meson.current_source_dir() / 'scripts/qapi/__init__.py',
                      meson.current_source_dir() / 'scripts/qapi/backend.py',

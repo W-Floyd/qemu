@@ -5,8 +5,8 @@
 #ifndef MALI_EXEC_H
 #define MALI_EXEC_H
 
-#ifdef MALI_GPU_METAL
-#include "mali-g51-metal.h"
+#ifdef MALI_GPU_ACCEL
+#include "mali-g51-accel.h"
 #endif
 
 /* The embedding device supplies checked physical RAM access. */
@@ -20,9 +20,9 @@ typedef enum GPUFaultType {
 } GPUFaultType;
 typedef struct GPUExec {
     GPUPipeline *pipeline;
-#ifdef MALI_GPU_METAL
-    GPUMetal *metal;
-    uint32_t metal_pixels, metal_render_pixels, metal_clears;
+#ifdef MALI_GPU_ACCEL
+    GPUAccel *metal;
+    uint32_t accel_pixels, accel_render_pixels, accel_clears;
 #endif
     GPUPhysicalIO io;
     GPUPhysicalCheck check; /* Optional side-effect-free RAM-range validation. */
@@ -368,10 +368,10 @@ static uint32_t gpu_clear_fragment(GPUExec *e, const uint8_t *job)
     if (!gpu_clear_rows(e, map, output, stride, start_byte, end_byte,
                         first_row, last_row, unit, rows_per_tile, NULL, 0)) { return 0x43; }
     uint8_t *clear_row = NULL;
-#ifdef MALI_GPU_METAL
+#ifdef MALI_GPU_ACCEL
     if (e->metal && (uint64_t)(end_byte - start_byte) * (last_row - first_row) >= 8192) {
-        clear_row = gpu_metal_clear_row(e->metal, color, sizeof(row));
-        e->metal_clears += clear_row != NULL;
+        clear_row = gpu_accel_clear_row(e->metal, color, sizeof(row));
+        e->accel_clears += clear_row != NULL;
     }
 #endif
     if (!clear_row) {

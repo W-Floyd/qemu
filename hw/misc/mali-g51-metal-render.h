@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Ported from a model published under the same licence. */
 #define GPU_METAL_SOURCE(...) #__VA_ARGS__
-static const char gpu_metal_render_source[] =
+static const char gpu_accel_render_source[] =
     "#include <metal_stdlib>\n"
 GPU_METAL_SOURCE(
 using namespace metal;

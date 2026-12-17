@@ -9,8 +9,8 @@
 static uint32_t gpu_render_spans(const GPUTriangle *t, GPURasterBounds b,
                                  unsigned x, unsigned y, uint32_t *spans)
 {
-    GPUMetalTriangle edges;
-    gpu_metal_edges(t, &edges, b.x0, b.y0);
+    GPUAccelTriangle edges;
+    gpu_accel_edges(t, &edges, b.x0, b.y0);
     *spans++ = b.y0 - y;
     *spans++ = b.y1 + 1 - y;
     uint32_t pixels = 0;
@@ -43,7 +43,7 @@ static uint32_t gpu_render_spans(const GPUTriangle *t, GPURasterBounds b,
 /* Keep native sampling inside the fragment subset with finite half exports
  * and bounded sensitivity to filter precision. CPU validation covers routing
  * and modifiers. The linearized IR lets us check each value before slot reuse. */
-static bool gpu_render_half_program(const GPUMetalProgramCode *code, const uint32_t *constants)
+static bool gpu_render_half_program(const GPUAccelProgramCode *code, const uint32_t *constants)
 {
     float magnitude[256] = {0}, sensitivity[256] = {0};
     unsigned levels[256] = {0};
@@ -54,7 +54,7 @@ static bool gpu_render_half_program(const GPUMetalProgramCode *code, const uint3
         magnitude[128 + i] = isfinite(a) && isfinite(b) ? fmaxf(fabsf(a), fabsf(b)) : INFINITY;
     }
     for (unsigned i = 0; i < code->op_count; i++) {
-        GPUMetalFragmentOp op = code->ops[i];
+        GPUAccelFragmentOp op = code->ops[i];
         unsigned a = op.src & 255, b = (op.src >> 8) & 255, c = (op.src >> 16) & 255;
         float limit, gain;
         switch (op.op) {
@@ -97,7 +97,7 @@ typedef struct GPURenderLowering {
     const GPUDraw *draw;
 } GPURenderLowering;
 
-static bool gpu_render_lower(const void *opaque, GPUMetalProgramCode *code)
+static bool gpu_render_lower(const void *opaque, GPUAccelProgramCode *code)
 {
     const GPURenderLowering *input = opaque;
     GPUFragmentIR *ir = calloc(1, sizeof(*ir));
@@ -129,7 +129,7 @@ static bool gpu_render_draw(GPUExec *e, const GPUDraw *d,
     enum { MAX_TRIANGLES = 64 };
     if (!e->metal || !d->count || d->count > MAX_TRIANGLES || tiles) { return false; }
 
-    GPUMetalRender draw = {.color = d->color};
+    GPUAccelRender draw = {.color = d->color};
     uint32_t flags = gpu_u32(d->blend), equation = gpu_u32(d->blend + 4);
     if ((gpu_u32(d->blend + 8) & 3) != 1) {
         /* These equations map directly to Metal's independent RGB/alpha factors. */
@@ -149,7 +149,7 @@ static bool gpu_render_draw(GPUExec *e, const GPUDraw *d,
         if ((preload >> 16) ||
             (preload && !(preload & (1u << 9)))) { return false; }
         if (!nearest && (texture->width > 256 || texture->height > 256)) { return false; }
-        draw.texture = (GPUMetalTexture){
+        draw.texture = (GPUAccelTexture){
             .width = texture->width, .height = texture->height, .order = texture->order,
             .swizzle = texture->swizzle, .wrap_s = texture->wrap_s, .wrap_t = texture->wrap_t,
             .flags = nearest,
@@ -179,7 +179,7 @@ static bool gpu_render_draw(GPUExec *e, const GPUDraw *d,
     draw.height = y1 - y0;
     size_t area = (size_t)draw.width * draw.height;
     if (area < (d->textured ? 2048 : 65536) || area > candidates * 2) { return false; }
-    GPUMetalProgram *native = NULL;
+    GPUAccelProgram *native = NULL;
     uint32_t constants[GPU_FRAGMENT_MAX_CONSTANTS];
     if (d->textured && !program->direct_texture_export) {
         uint32_t preload = gpu_u32(d->state + 60), state = gpu_u32(d->state + 48);
@@ -187,16 +187,16 @@ static bool gpu_render_draw(GPUExec *e, const GPUDraw *d,
         if (!preload || uniforms >= GPU_FRAGMENT_MAX_CONSTANTS || program->export_format ||
             program->has_varying || program->has_filtered_sample) { return false; }
         GPURenderLowering input = {.program = program, .draw = d};
-        native = gpu_metal_get_program(e->metal, program->clauses,
+        native = gpu_accel_get_program(e->metal, program->clauses,
                                        program->count * sizeof(*program->clauses),
                                        preload, state, gpu_render_lower, &input);
         if (!native) { return false; }
-        const GPUMetalProgramCode *code = gpu_metal_program_code(native);
+        const GPUAccelProgramCode *code = gpu_accel_program_code(native);
         memcpy(constants, code->constants, code->constant_count * sizeof(*constants));
         memcpy(constants, program->p.uniforms, uniforms * sizeof(*constants));
         if (!gpu_render_half_program(code, constants)) { return false; }
     }
-    GPUMetalVertex vertices[MAX_TRIANGLES * 3];
+    GPUAccelVertex vertices[MAX_TRIANGLES * 3];
     size_t axes_per_triangle = nearest ? draw.width + draw.height : 0;
     uint32_t *spans = malloc((span_count + count * axes_per_triangle) * sizeof(*spans));
     if (!spans) { return false; }
@@ -207,15 +207,15 @@ static bool gpu_render_draw(GPUExec *e, const GPUDraw *d,
     for (unsigned i = 0; i < count; i++) {
         const GPUTriangle *t = &d->tri[visible[i]];
         if (nearest) {
-            GPUMetalTriangle edges;
-            gpu_metal_edges(t, &edges, x0, y0);
+            GPUAccelTriangle edges;
+            gpu_accel_edges(t, &edges, x0, y0);
             int exponent;
             if (t->reciprocal_w[0] != t->reciprocal_w[1] ||
                 t->reciprocal_w[0] != t->reciprocal_w[2] ||
                 frexpf(t->reciprocal_w[0], &exponent) != 0.5f ||
-                !gpu_metal_axis(t, &edges, t->u, true, x0, draw.width, texture->wrap_s,
+                !gpu_accel_axis(t, &edges, t->u, true, x0, draw.width, texture->wrap_s,
                                 texture->width, texture->unnormalized, axes + i * axes_per_triangle) ||
-                !gpu_metal_axis(t, &edges, t->v, false, y0, draw.height, texture->wrap_t,
+                !gpu_accel_axis(t, &edges, t->v, false, y0, draw.height, texture->wrap_t,
                                 texture->height, texture->unnormalized,
                                 axes + i * axes_per_triangle + draw.width)) { goto done; }
         }
@@ -235,19 +235,19 @@ static bool gpu_render_draw(GPUExec *e, const GPUDraw *d,
                 }
                 if (fabsf(u) > 4 || fabsf(v) > 4) { goto done; }
             }
-            vertices[i * 3 + k] = (GPUMetalVertex){x, y, w, u, v, offset, i * axes_per_triangle};
+            vertices[i * 3 + k] = (GPUAccelVertex){x, y, w, u, v, offset, i * axes_per_triangle};
         }
         expected += gpu_render_spans(t, bounds[i], x0, y0, spans + offset);
         offset += bounds[i].y1 - bounds[i].y0 + 3;
     }
-    ok = expected && gpu_metal_render(e->metal, &draw, vertices, count * 3, spans, span_count,
+    ok = expected && gpu_accel_render(e->metal, &draw, vertices, count * 3, spans, span_count,
                                       axes, count * axes_per_triangle, texture->pixels,
                                       image + ((size_t)y0 * width + x0) * 4, width * 4,
                                       native, native ? constants : NULL, expected);
     if (ok) {
         *samples += candidates;
         *pixels = expected;
-        e->metal_render_pixels += expected;
+        e->accel_render_pixels += expected;
     }
 done:
     free(spans);

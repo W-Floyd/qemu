@@ -7,23 +7,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "mali-g51-metal.h"
+#include "mali-g51-accel.h"
 #include "mali-g51-metal-kernel.h"
 #include "mali-g51-metal-render.h"
 
 enum { GPU_RENDER_PROGRAMS = 32 };
 
-struct GPUMetalProgram {
+struct GPUAccelProgram {
     void *clauses;
     size_t size;
     uint32_t preload, state;
-    GPUMetalProgramCode code;
+    GPUAccelProgramCode code;
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> pipeline[3];
     bool tried[3], tried_library;
 };
 
-struct GPUMetal {
+struct GPUAccel {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> clear, draw, shade;
@@ -31,7 +31,7 @@ struct GPUMetal {
     id<MTLLibrary> render_library;
     id<MTLRenderPipelineState> render[2][3];
     bool tried_pipeline[2][3];
-    GPUMetalProgram programs[GPU_RENDER_PROGRAMS];
+    GPUAccelProgram programs[GPU_RENDER_PROGRAMS];
     unsigned program_count;
     id<MTLSamplerState> samplers[8];
     id<MTLTexture> target, texture;
@@ -42,7 +42,7 @@ struct GPUMetal {
     size_t clear_size;
 };
 
-void gpu_metal_destroy(GPUMetal *metal)
+void gpu_accel_destroy(GPUAccel *metal)
 {
     if (!metal) {
         return;
@@ -60,7 +60,7 @@ void gpu_metal_destroy(GPUMetal *metal)
         [metal->samplers[i] release];
     }
     for (unsigned i = 0; i < metal->program_count; i++) {
-        GPUMetalProgram *program = &metal->programs[i];
+        GPUAccelProgram *program = &metal->programs[i];
         free(program->clauses);
         [program->library release];
         for (unsigned j = 0; j < 3; j++) { [program->pipeline[j] release]; }
@@ -77,16 +77,16 @@ void gpu_metal_destroy(GPUMetal *metal)
     free(metal);
 }
 
-GPUMetal *gpu_metal_create(void)
+GPUAccel *gpu_accel_create(void)
 {
     @autoreleasepool {
-        GPUMetal *metal = calloc(1, sizeof(*metal));
+        GPUAccel *metal = calloc(1, sizeof(*metal));
         if (!metal) {
             return NULL;
         }
         metal->device = MTLCreateSystemDefaultDevice();
         if (metal->device.hasUnifiedMemory) {
-            NSString *source = [NSString stringWithUTF8String:gpu_metal_source];
+            NSString *source = [NSString stringWithUTF8String:gpu_accel_source];
             id<MTLLibrary> library = [metal->device newLibraryWithSource:source
                                                                options:nil error:NULL];
             id<MTLFunction> draw = [library newFunctionWithName:@"draw_pixels"];
@@ -103,12 +103,12 @@ GPUMetal *gpu_metal_create(void)
         if (metal->draw && metal->clear && metal->queue) {
             return metal;
         }
-        gpu_metal_destroy(metal);
+        gpu_accel_destroy(metal);
         return NULL;
     }
 }
 
-static bool gpu_metal_buffer(GPUMetal *metal, id<MTLBuffer> *buffer, size_t size)
+static bool gpu_accel_buffer(GPUAccel *metal, id<MTLBuffer> *buffer, size_t size)
 {
     if ((*buffer).length < size) {
         id<MTLBuffer> next = [metal->device newBufferWithLength:size
@@ -122,19 +122,19 @@ static bool gpu_metal_buffer(GPUMetal *metal, id<MTLBuffer> *buffer, size_t size
     return true;
 }
 
-static bool gpu_metal_finish(id<MTLCommandBuffer> command)
+static bool gpu_accel_finish(id<MTLCommandBuffer> command)
 {
     [command commit];
     [command waitUntilCompleted];
     return command.status == MTLCommandBufferStatusCompleted;
 }
 
-uint8_t *gpu_metal_clear_row(GPUMetal *metal, uint32_t color, size_t size)
+uint8_t *gpu_accel_clear_row(GPUAccel *metal, uint32_t color, size_t size)
 {
     @autoreleasepool {
         if (metal->clear_size < size || metal->clear_color != color) {
             metal->clear_size = 0;
-            if (!gpu_metal_buffer(metal, &metal->clear_row, size)) {
+            if (!gpu_accel_buffer(metal, &metal->clear_row, size)) {
                 return NULL;
             }
             id<MTLCommandBuffer> command = [metal->queue commandBuffer];
@@ -148,7 +148,7 @@ uint8_t *gpu_metal_clear_row(GPUMetal *metal, uint32_t color, size_t size)
             [encoder dispatchThreads:MTLSizeMake(size / 4, 1, 1)
                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             [encoder endEncoding];
-            if (!gpu_metal_finish(command)) {
+            if (!gpu_accel_finish(command)) {
                 return NULL;
             }
             metal->clear_color = color;
@@ -158,12 +158,12 @@ uint8_t *gpu_metal_clear_row(GPUMetal *metal, uint32_t color, size_t size)
     }
 }
 
-static size_t gpu_metal_align(size_t size)
+static size_t gpu_accel_align(size_t size)
 {
     return (size + 255) & ~(size_t)255;
 }
 
-bool gpu_metal_draw(GPUMetal *metal, const GPUMetalDraw *draw,
+bool gpu_accel_draw(GPUAccel *metal, const GPUAccelDraw *draw,
                    uint8_t *image, size_t stride,
                    const uint8_t *texture, size_t texture_size,
                    const uint32_t *axes, size_t axes_size,
@@ -171,14 +171,14 @@ bool gpu_metal_draw(GPUMetal *metal, const GPUMetalDraw *draw,
 {
     @autoreleasepool {
         size_t row_size = draw->width * 4;
-        size_t axes_offset = gpu_metal_align(texture_size);
-        size_t tiles_offset = axes_offset + gpu_metal_align(axes_size);
+        size_t axes_offset = gpu_accel_align(texture_size);
+        size_t tiles_offset = axes_offset + gpu_accel_align(axes_size);
         size_t stats_offset = tiles_offset + (tiles ? 8192 : 0);
         size_t lookup_offset = lookup ? stats_offset + 256 : stats_offset;
-        size_t lookup_size = draw->mode == GPU_METAL_PREMULTIPLIED ? 1024 : 4096;
+        size_t lookup_size = draw->mode == GPU_DRAW_PREMULTIPLIED ? 1024 : 4096;
         size_t input_size = stats_offset + 256 + (lookup ? lookup_size : 0);
-        if (!gpu_metal_buffer(metal, &metal->image, row_size * draw->height) ||
-            !gpu_metal_buffer(metal, &metal->input, input_size)) {
+        if (!gpu_accel_buffer(metal, &metal->image, row_size * draw->height) ||
+            !gpu_accel_buffer(metal, &metal->input, input_size)) {
             return false;
         }
         uint8_t *input = metal->input.contents;
@@ -216,7 +216,7 @@ bool gpu_metal_draw(GPUMetal *metal, const GPUMetalDraw *draw,
         [encoder dispatchThreads:MTLSizeMake(draw->width, draw->height, 1)
            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         [encoder endEncoding];
-        if (!gpu_metal_finish(command) || stats[1]) {
+        if (!gpu_accel_finish(command) || stats[1]) {
             return false;
         }
         for (unsigned y = 0; y < draw->height; y++) {
@@ -227,12 +227,12 @@ bool gpu_metal_draw(GPUMetal *metal, const GPUMetalDraw *draw,
     }
 }
 
-static bool gpu_metal_fragment_pipeline(GPUMetal *metal)
+static bool gpu_accel_fragment_pipeline(GPUAccel *metal)
 {
     if (!metal->tried_shade) {
         metal->tried_shade = true;
-        NSString *source = [NSString stringWithFormat:@"%s\n%s", gpu_metal_source,
-                            gpu_metal_fragment_source];
+        NSString *source = [NSString stringWithFormat:@"%s\n%s", gpu_accel_source,
+                            gpu_accel_fragment_source];
         MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
@@ -259,29 +259,29 @@ static bool gpu_metal_fragment_pipeline(GPUMetal *metal)
     return metal->shade != nil;
 }
 
-bool gpu_metal_shade(GPUMetal *metal, const GPUMetalDraw *draw,
-                    const GPUMetalFragment *fragment, const GPUMetalFragmentOp *ops,
+bool gpu_accel_shade(GPUAccel *metal, const GPUAccelDraw *draw,
+                    const GPUAccelFragment *fragment, const GPUAccelFragmentOp *ops,
                     const uint32_t *constants, unsigned constant_count,
                     const uint8_t *texture[2], const uint32_t *varyings, size_t varying_count,
-                    const GPUMetalTriangle *triangles, const void *tiles,
+                    const GPUAccelTriangle *triangles, const void *tiles,
                     uint8_t *image, size_t stride, uint32_t *pixels)
 {
     @autoreleasepool {
-        if (!gpu_metal_fragment_pipeline(metal)) { return false; }
+        if (!gpu_accel_fragment_pipeline(metal)) { return false; }
         size_t row_size = draw->width * 4;
         size_t texture_size[2];
         for (unsigned i = 0; i < 2; i++) {
             texture_size[i] = (size_t)fragment->texture[i].width * fragment->texture[i].height * 4;
         }
-        size_t varying_offset = gpu_metal_align(texture_size[0] + texture_size[1]);
-        size_t tiles_offset = varying_offset + gpu_metal_align(varying_count * sizeof(*varyings));
+        size_t varying_offset = gpu_accel_align(texture_size[0] + texture_size[1]);
+        size_t tiles_offset = varying_offset + gpu_accel_align(varying_count * sizeof(*varyings));
         size_t stats_offset = tiles_offset + (tiles ? 8192 : 0);
         size_t ops_offset = stats_offset + 256;
-        size_t constants_offset = ops_offset + gpu_metal_align(fragment->op_count * sizeof(*ops));
-        size_t triangles_offset = constants_offset + gpu_metal_align(constant_count * sizeof(*constants));
-        size_t end = triangles_offset + gpu_metal_align((draw->count ? draw->count : 1) * sizeof(*triangles));
-        if (!gpu_metal_buffer(metal, &metal->image, row_size * draw->height) ||
-            !gpu_metal_buffer(metal, &metal->input, end)) {
+        size_t constants_offset = ops_offset + gpu_accel_align(fragment->op_count * sizeof(*ops));
+        size_t triangles_offset = constants_offset + gpu_accel_align(constant_count * sizeof(*constants));
+        size_t end = triangles_offset + gpu_accel_align((draw->count ? draw->count : 1) * sizeof(*triangles));
+        if (!gpu_accel_buffer(metal, &metal->image, row_size * draw->height) ||
+            !gpu_accel_buffer(metal, &metal->input, end)) {
             return false;
         }
         uint8_t *input = metal->input.contents;
@@ -316,7 +316,7 @@ bool gpu_metal_shade(GPUMetal *metal, const GPUMetalDraw *draw,
         [encoder dispatchThreads:MTLSizeMake(draw->width, draw->height, 1)
            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         [encoder endEncoding];
-        if (!gpu_metal_finish(command) || stats[1]) { return false; }
+        if (!gpu_accel_finish(command) || stats[1]) { return false; }
         for (unsigned y = 0; y < draw->height; y++) {
             memcpy(image + y * stride, scratch + y * row_size, row_size);
         }
@@ -325,19 +325,19 @@ bool gpu_metal_shade(GPUMetal *metal, const GPUMetalDraw *draw,
     }
 }
 
-GPUMetalProgram *gpu_metal_get_program(GPUMetal *metal, const void *clauses, size_t size,
+GPUAccelProgram *gpu_accel_get_program(GPUAccel *metal, const void *clauses, size_t size,
                                       uint32_t preload, uint32_t state,
-                                      GPUMetalLowerProgram lower, const void *opaque)
+                                      GPUAccelLowerProgram lower, const void *opaque)
 {
     for (unsigned i = 0; i < metal->program_count; i++) {
-        GPUMetalProgram *p = &metal->programs[i];
+        GPUAccelProgram *p = &metal->programs[i];
         if (p->size == size && p->preload == preload && p->state == state &&
             !memcmp(p->clauses, clauses, size)) {
             return p;
         }
     }
     if (metal->program_count == GPU_RENDER_PROGRAMS) { return NULL; }
-    GPUMetalProgram *p = &metal->programs[metal->program_count];
+    GPUAccelProgram *p = &metal->programs[metal->program_count];
     if (!lower(opaque, &p->code) || !p->code.op_count) { return NULL; }
     void *key = malloc(size);
     if (!key) { return NULL; }
@@ -350,17 +350,17 @@ GPUMetalProgram *gpu_metal_get_program(GPUMetal *metal, const void *clauses, siz
     return p;
 }
 
-const GPUMetalProgramCode *gpu_metal_program_code(const GPUMetalProgram *program)
+const GPUAccelProgramCode *gpu_accel_program_code(const GPUAccelProgram *program)
 {
     return &program->code;
 }
 
-static id<MTLLibrary> gpu_metal_render_program(GPUMetal *metal, GPUMetalProgram *program)
+static id<MTLLibrary> gpu_accel_render_program(GPUAccel *metal, GPUAccelProgram *program)
 {
     if (program->tried_library) { return program->library; }
     program->tried_library = true;
     NSMutableString *source = [NSMutableString stringWithFormat:@"%s\n%s\n%s",
-                               gpu_metal_source, gpu_metal_fragment_source, gpu_metal_render_source];
+                               gpu_accel_source, gpu_accel_fragment_source, gpu_accel_render_source];
     [source appendString:
         @"\nfragment float4 program_fragment(Raster in [[stage_in]],"
          "const device uint *spans [[buffer(0)]], const device uint *axes [[buffer(1)]],"
@@ -370,7 +370,7 @@ static id<MTLLibrary> gpu_metal_render_program(GPUMetal *metal, GPUMetalProgram 
          "if (!in_span(in, spans)) { discard_fragment(); return 0; }"
          "uint regs[GPU_FRAGMENT_REGISTERS]; bool failed = false;\n"];
     for (unsigned i = 0; i < program->code.op_count; i++) {
-        GPUMetalFragmentOp op = program->code.ops[i];
+        GPUAccelFragmentOp op = program->code.ops[i];
         unsigned a = op.src & 255, b = (op.src >> 8) & 255, c = (op.src >> 16) & 255;
         switch (op.op) {
         case GPU_F_PRELOAD:
@@ -403,21 +403,21 @@ static id<MTLLibrary> gpu_metal_render_program(GPUMetal *metal, GPUMetalProgram 
     return program->library;
 }
 
-static id<MTLRenderPipelineState> gpu_metal_render_pipeline(GPUMetal *metal,
+static id<MTLRenderPipelineState> gpu_accel_render_pipeline(GPUAccel *metal,
                                                             bool textured, unsigned blend,
-                                                            GPUMetalProgram *program)
+                                                            GPUAccelProgram *program)
 {
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> *pipeline;
     bool *tried;
     if (program) {
-        library = gpu_metal_render_program(metal, program);
+        library = gpu_accel_render_program(metal, program);
         pipeline = &program->pipeline[blend];
         tried = &program->tried[blend];
     } else {
         if (!metal->tried_render) {
             metal->tried_render = true;
-            NSString *source = [NSString stringWithUTF8String:gpu_metal_render_source];
+            NSString *source = [NSString stringWithUTF8String:gpu_accel_render_source];
             metal->render_library = [metal->device newLibraryWithSource:source options:nil error:NULL];
         }
         library = metal->render_library;
@@ -448,7 +448,7 @@ static id<MTLRenderPipelineState> gpu_metal_render_pipeline(GPUMetal *metal,
     return *pipeline;
 }
 
-static bool gpu_metal_render_texture(GPUMetal *metal, id<MTLTexture> *slot,
+static bool gpu_accel_render_texture(GPUAccel *metal, id<MTLTexture> *slot,
                                      unsigned width, unsigned height, MTLTextureUsage usage)
 {
     if ((*slot).width == width && (*slot).height == height) { return true; }
@@ -464,7 +464,7 @@ static bool gpu_metal_render_texture(GPUMetal *metal, id<MTLTexture> *slot,
     return true;
 }
 
-static id<MTLSamplerState> gpu_metal_sampler(GPUMetal *metal, const GPUMetalTexture *texture)
+static id<MTLSamplerState> gpu_accel_sampler(GPUAccel *metal, const GPUAccelTexture *texture)
 {
     bool nearest = texture->flags & 1;
     bool repeat_s = texture->wrap_s == 8, repeat_t = texture->wrap_t == 8;
@@ -481,37 +481,37 @@ static id<MTLSamplerState> gpu_metal_sampler(GPUMetal *metal, const GPUMetalText
     return metal->samplers[index];
 }
 
-bool gpu_metal_render(GPUMetal *metal, const GPUMetalRender *draw,
-                     const GPUMetalVertex *vertices, unsigned count,
+bool gpu_accel_render(GPUAccel *metal, const GPUAccelRender *draw,
+                     const GPUAccelVertex *vertices, unsigned count,
                      const uint32_t *spans, size_t span_count,
                      const uint32_t *axes, size_t axis_count,
                      const uint8_t *texture, uint8_t *image, size_t stride,
-                     GPUMetalProgram *program, const uint32_t *constants,
+                     GPUAccelProgram *program, const uint32_t *constants,
                      uint32_t expected_pixels)
 {
     @autoreleasepool {
         id<MTLRenderPipelineState> pipeline =
-            gpu_metal_render_pipeline(metal, texture != NULL, draw->blend, program);
+            gpu_accel_render_pipeline(metal, texture != NULL, draw->blend, program);
         size_t vertex_size = count * sizeof(*vertices);
-        size_t span_offset = gpu_metal_align(vertex_size);
+        size_t span_offset = gpu_accel_align(vertex_size);
         size_t span_size = span_count * sizeof(*spans);
-        size_t axis_offset = span_offset + gpu_metal_align(span_size);
+        size_t axis_offset = span_offset + gpu_accel_align(span_size);
         if (!pipeline ||
-            !gpu_metal_render_texture(metal, &metal->target, draw->width, draw->height,
+            !gpu_accel_render_texture(metal, &metal->target, draw->width, draw->height,
                                       MTLTextureUsageRenderTarget) ||
-            !gpu_metal_buffer(metal, &metal->geometry,
+            !gpu_accel_buffer(metal, &metal->geometry,
                               axis_offset + (axis_count ? axis_count * sizeof(*axes) : 4)) ||
-            !gpu_metal_buffer(metal, &metal->visibility, 256)) { return false; }
+            !gpu_accel_buffer(metal, &metal->visibility, 256)) { return false; }
         uint8_t *geometry = metal->geometry.contents;
         memcpy(geometry, vertices, vertex_size);
         memcpy(geometry + span_offset, spans, span_size);
         if (axis_count) { memcpy(geometry + axis_offset, axes, axis_count * sizeof(*axes)); }
 
         id<MTLSamplerState> sampler = nil;
-        const GPUMetalTexture *t = &draw->texture;
+        const GPUAccelTexture *t = &draw->texture;
         if (texture) {
-            sampler = gpu_metal_sampler(metal, t);
-            if (!sampler || !gpu_metal_render_texture(metal, &metal->texture, t->width, t->height,
+            sampler = gpu_accel_sampler(metal, t);
+            if (!sampler || !gpu_accel_render_texture(metal, &metal->texture, t->width, t->height,
                                                       MTLTextureUsageShaderRead)) { return false; }
             [metal->texture replaceRegion:MTLRegionMake2D(0, 0, t->width, t->height)
                               mipmapLevel:0 withBytes:texture bytesPerRow:t->width * 4];
@@ -549,7 +549,7 @@ bool gpu_metal_render(GPUMetal *metal, const GPUMetalRender *draw,
         }
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:count];
         [encoder endEncoding];
-        if (!gpu_metal_finish(command) || *visible != expected_pixels) { return false; }
+        if (!gpu_accel_finish(command) || *visible != expected_pixels) { return false; }
         [metal->target getBytes:image bytesPerRow:stride fromRegion:region mipmapLevel:0];
         return true;
     }

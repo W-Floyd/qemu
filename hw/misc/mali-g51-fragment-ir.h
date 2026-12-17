@@ -16,17 +16,17 @@
 enum { GPU_F_INVALID, GPU_FRAGMENT_OPS(GPU_FRAGMENT_ENUM) };
 #undef GPU_FRAGMENT_ENUM
 
-typedef struct GPUMetalFragmentOp {
+typedef struct GPUAccelFragmentOp {
     uint32_t op, bits, dst, src;
-} GPUMetalFragmentOp;
+} GPUAccelFragmentOp;
 
-typedef struct GPUMetalTexture {
+typedef struct GPUAccelTexture {
     uint32_t offset, width, height, order, swizzle, wrap_s, wrap_t, flags;
-} GPUMetalTexture;
+} GPUAccelTexture;
 
-typedef struct GPUMetalFragment {
-    GPUMetalTexture texture[2];
+typedef struct GPUAccelFragment {
+    GPUAccelTexture texture[2];
     uint32_t op_count, flags, equation, opaque;
-} GPUMetalFragment;
+} GPUAccelFragment;
 
 #endif

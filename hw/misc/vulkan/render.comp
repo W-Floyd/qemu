@@ -1,0 +1,308 @@
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+struct Vertex {
+    float x, y, w, u, v;
+    uint span_offset, axes;
+};
+
+struct RenderTexture {
+    uint offset, width, height, order, swizzle, wrap_s, wrap_t, flags;
+};
+
+struct FragmentTexture {
+    uint offset, width, height, order, swizzle, wrap_s, wrap_t, flags;
+};
+
+struct RenderDraw {
+    uint width, height, color, blend;
+    RenderTexture texture;
+};
+
+struct FragmentOp { uint op, bits, dst, src; };
+
+struct ProgramInfo {
+    uint vertex_count, op_count, constant_count, has_program;
+};
+
+layout(std430, set = 0, binding = 0) buffer Img { uint image[]; };
+layout(std430, set = 0, binding = 1) readonly buffer DrawB { RenderDraw draw; };
+layout(std430, set = 0, binding = 2) readonly buffer VertB { Vertex vertices[]; };
+layout(std430, set = 0, binding = 3) readonly buffer SpanB { uint spans[]; };
+layout(std430, set = 0, binding = 4) readonly buffer AxesB { uint axes[]; };
+layout(std430, set = 0, binding = 5) readonly buffer TexB { uint texels[]; };
+layout(std430, set = 0, binding = 6) readonly buffer InfoB { ProgramInfo info; };
+layout(std430, set = 0, binding = 7) buffer StatsB { uint stats[2]; };
+layout(std430, set = 0, binding = 8) readonly buffer ConstB { uint constants[]; };
+layout(std430, set = 0, binding = 9) readonly buffer OpsB { FragmentOp ops[]; };
+
+#include "common.glsl"
+
+bool in_span(uint offset, uvec2 pos)
+{
+    uint first = spans[offset], end = spans[offset + 1u];
+    if (pos.y < first || pos.y >= end) { return false; }
+    uint span = spans[offset + 2u + pos.y - first];
+    return pos.x >= (span & 65535u) && pos.x < (span >> 16u);
+}
+
+/* value / 255 rounded to nearest-even float32. */
+uint divide_255(float value)
+{
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7fffffffu) == 0u) { return 0u; }
+    uint significand = (bits & 0x7fffffu) | 0x800000u;
+    uint shift = significand >= (255u << 16u) ? 7u : 8u;
+    uint quotient = ((significand << shift) + 127u) / 255u;
+    return (bits & 0x7f800000u) - ((shift + 1u) << 23u) + quotient;
+}
+
+uint half_from_unorm(uint value)
+{
+    if (value == 0u) { return 0u; }
+    return float_to_half(divide_255(float(value)));
+}
+
+float half_round(uint bits)
+{
+    return uintBitsToFloat(half_to_float(float_to_half(bits)));
+}
+
+float coordinate(float value, uint wrap, uint size)
+{
+    return (wrap == 8u ? value - floor(value) : clamp(value, 0.0, 1.0)) * float(size);
+}
+
+int wrap_texel(int x, uint wrap, int size)
+{
+    if (wrap == 8u) {
+        x %= size;
+        if (x < 0) { x += size; }
+    }
+    return clamp(x, 0, size - 1);
+}
+
+uint read_texel(FragmentTexture t, int x, int y)
+{
+    int xx = wrap_texel(x, t.wrap_s, int(t.width));
+    int yy = wrap_texel(y, t.wrap_t, int(t.height));
+    return texel_swizzle(texels[t.offset + uint(yy) * t.width + uint(xx)],
+                         t.order, t.swizzle);
+}
+
+FragmentTexture render_texture(void)
+{
+    RenderTexture t = draw.texture;
+    return FragmentTexture(0u, t.width, t.height, t.order, t.swizzle,
+                           t.wrap_s, t.wrap_t, t.flags & 1u);
+}
+
+/* Learned from the vertex stage: screen-space barycentrics and the
+ * perspective weights derived from the clip-space w values. */
+vec2 interpolate_uv(Vertex v0, Vertex v1, Vertex v2, vec2 pos)
+{
+    precise float x0 = (v0.x * 0.5 + 0.5) * float(draw.width);
+    precise float y0 = (0.5 - v0.y * 0.5) * float(draw.height);
+    precise float x1 = (v1.x * 0.5 + 0.5) * float(draw.width);
+    precise float y1 = (0.5 - v1.y * 0.5) * float(draw.height);
+    precise float x2 = (v2.x * 0.5 + 0.5) * float(draw.width);
+    precise float y2 = (0.5 - v2.y * 0.5) * float(draw.height);
+    precise float px = pos.x + 0.5, py = pos.y + 0.5;
+    precise float d = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    if (d == 0.0) {
+        return vec2(0.0);
+    }
+    precise float l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / d;
+    precise float l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / d;
+    precise float l2 = 1.0 - l0 - l1;
+    precise float rw0 = 1.0 / v0.w, rw1 = 1.0 / v1.w, rw2 = 1.0 / v2.w;
+    precise float a = l0 * rw0, b = l1 * rw1, c = l2 * rw2;
+    precise float sum = a + b + c;
+    if (sum == 0.0) {
+        return vec2(0.0);
+    }
+    return vec2((a * v0.u + b * v1.u + c * v2.u) / sum,
+                (a * v0.v + b * v1.v + c * v2.v) / sum);
+}
+
+/* Trilinear-in-2D texel matching the hardware sampler used by the render
+ * pipeline: normalized coordinates, wrap/clamp addressing, linear filter. */
+vec4 sample_bilinear(FragmentTexture t, Vertex v0, Vertex v1, Vertex v2, uvec2 pos)
+{
+    vec2 uv = interpolate_uv(v0, v1, v2, vec2(pos));
+    float u = coordinate(uv.x, t.wrap_s, t.width);
+    float v = coordinate(uv.y, t.wrap_t, t.height);
+    u -= 0.5;
+    v -= 0.5;
+    int x = int(floor(u)), y = int(floor(v));
+    precise float fx = u - float(x);
+    precise float fy = v - float(y);
+    uvec4 colors = uvec4(read_texel(t, x, y), read_texel(t, x + 1, y),
+                         read_texel(t, x, y + 1), read_texel(t, x + 1, y + 1));
+    vec4 result;
+    for (uint c = 0u; c < 4u; c++) {
+        vec4 ch = vec4((colors >> (8u * c)) & uvec4(255u));
+        precise float top = fma(ch.y - ch.x, fx, ch.x);
+        precise float bottom = fma(ch.w - ch.z, fx, ch.z);
+        precise float value = fma(top, 1.0 - fy, bottom * fy);
+        result[c] = half_round(divide_255(value));
+    }
+    return result;
+}
+
+/* gpu_render_half_program admits only PRELOAD/HADD/HFMA/ATEST/EXPORT. */
+vec4 run_program(Vertex v0, Vertex v1, Vertex v2, uvec2 pos, inout bool failed)
+{
+    FragmentTexture t = render_texture();
+    bool nearest = (t.flags & 1u) != 0u;
+    uint regs[GPU_FRAGMENT_REGISTERS];
+    for (uint i = 0u; i < GPU_FRAGMENT_REGISTERS; i++) { regs[i] = 0u; }
+    bool half_failed = false;
+    for (uint i = 0u; i < info.op_count && !failed; i++) {
+        FragmentOp t_op = ops[i];
+        uint src[4];
+        for (uint k = 0u; k < 4u; k++) {
+            uint index = (t_op.src >> (8u * k)) & 255u;
+            src[k] = (index & 128u) != 0u ? constants[index & 127u] : regs[index];
+        }
+        if (t_op.op == GPU_F_PRELOAD) {
+            uvec4 h;
+            if (nearest) {
+                uint u = axes[v0.axes + pos.x];
+                uint v = axes[v0.axes + draw.width + pos.y];
+                uint color = texel_swizzle(texels[t.offset + v * t.width + u],
+                                           t.order, t.swizzle);
+                h = uvec4(half_from_unorm((color >> 0u) & 255u),
+                          half_from_unorm((color >> 8u) & 255u),
+                          half_from_unorm((color >> 16u) & 255u),
+                          half_from_unorm((color >> 24u) & 255u));
+            } else {
+                vec4 texel = sample_bilinear(t, v0, v1, v2, pos);
+                h = uvec4(float_to_half(floatBitsToUint(texel.r)),
+                          float_to_half(floatBitsToUint(texel.g)),
+                          float_to_half(floatBitsToUint(texel.b)),
+                          float_to_half(floatBitsToUint(texel.a)));
+            }
+            regs[t_op.dst] = h.x | (h.y << 16u);
+            regs[t_op.dst + 1u] = h.z | (h.w << 16u);
+        } else if (t_op.op == GPU_F_HADD || t_op.op == GPU_F_HFMA) {
+            regs[t_op.dst] = half_alu(t_op.op, t_op.bits,
+                                      uvec3(src[0], src[1], src[2]), half_failed);
+        } else if (t_op.op == GPU_F_ATEST) {
+            if (src[0] != 0xffffffffu) { failed = true; }
+        } else if (t_op.op == GPU_F_EXPORT) {
+            uint rg = src[0], ba = src[1];
+            return clamp(vec4(uintBitsToFloat(half_to_float(rg)),
+                              uintBitsToFloat(half_to_float(rg >> 16u)),
+                              uintBitsToFloat(half_to_float(ba)),
+                              uintBitsToFloat(half_to_float(ba >> 16u))),
+                         0.0, 1.0);
+        } else {
+            failed = true;
+        }
+    }
+    if (half_failed) { failed = true; }
+    return vec4(0.0);
+}
+
+/* Metal's RGBA8 UNorm blending: source converted from half4 to float, both
+ * operands clamped to [0,1], evaluated exactly, then rounded to unorm8. */
+uint unorm_from_blend(BlendFloat value)
+{
+    if (value.negative || value.mantissa == 0ul) { return 0u; }
+    if (value.exponent >= 0) { return 255u; }
+    value = blend_fma(value, BlendFloat(uint64_t(255) << 45u, 7, false),
+                      BlendFloat(0ul, 0, false));
+    if (value.exponent < -1) { return 0u; }
+    uint shift = uint(52 - value.exponent);
+    uint64_t integer = value.mantissa >> shift;
+    uint64_t fraction = value.mantissa & ((uint64_t(1) << shift) - 1ul);
+    uint64_t midpoint = uint64_t(1) << (shift - 1u);
+    uint rounded = uint(integer + ((fraction > midpoint ||
+                                    (fraction == midpoint && (integer & 1ul) != 0ul)) ?
+                                       1ul : 0ul));
+    return min(rounded, 255u);
+}
+
+uint blend_pixel(uint dst, vec4 src, uint blend)
+{
+    if (blend == 0u) {
+        uvec4 rgba = uvec4(roundEven(clamp(src, 0.0, 1.0) * 255.0));
+        return rgba.x | (rgba.y << 8u) | (rgba.z << 16u) | (rgba.w << 24u);
+    }
+    BlendFloat zero = BlendFloat(0ul, 0, false);
+    BlendFloat one = BlendFloat(uint64_t(1) << 52u, 0, false);
+    uint words[4];
+    for (uint c = 0u; c < 4u; c++) {
+        words[c] = floatBitsToUint(clamp(src[c], 0.0, 1.0));
+    }
+    BlendFloat s[4];
+    for (uint c = 0u; c < 4u; c++) {
+        s[c] = blend_float(words[c]);
+    }
+    BlendFloat sa = s[3];
+    BlendFloat minus_sa = sa;
+    minus_sa.negative = true;
+    BlendFloat one_minus_sa = blend_add(one, minus_sa);
+    uint out_color = 0u;
+    for (uint c = 0u; c < 4u; c++) {
+        BlendFloat dc = blend_unorm((dst >> (8u * c)) & 255u, 255u);
+        BlendFloat value;
+        if (blend == 1u) {
+            value = blend_add(s[c], blend_fma(dc, one_minus_sa, zero));
+        } else {
+            value = blend_add(blend_fma(s[c], sa, zero),
+                              blend_fma(dc, one_minus_sa, zero));
+        }
+        out_color |= unorm_from_blend(value) << (8u * c);
+    }
+    return out_color;
+}
+
+void main()
+{
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    if (pos.x >= draw.width || pos.y >= draw.height) { return; }
+    uint index = pos.y * draw.width + pos.x;
+    uint hits = 0u;
+    bool failed = false;
+    bool textured = draw.texture.width != 0u && draw.texture.height != 0u;
+    bool nearest = (draw.texture.flags & 1u) != 0u;
+    uint color = image[index];
+    uint triangles = info.vertex_count / 3u;
+    for (uint i = 0u; i < triangles && !failed; i++) {
+        Vertex v0 = vertices[i * 3u];
+        if (!in_span(v0.span_offset, pos)) { continue; }
+        Vertex v1 = vertices[i * 3u + 1u], v2 = vertices[i * 3u + 2u];
+        vec4 src;
+        if (!textured) {
+            src = vec4(float((draw.color >> 0u) & 255u),
+                       float((draw.color >> 8u) & 255u),
+                       float((draw.color >> 16u) & 255u),
+                       float((draw.color >> 24u) & 255u)) / 255.0;
+        } else if (info.has_program != 0u) {
+            src = run_program(v0, v1, v2, pos, failed);
+        } else if (nearest) {
+            uint u = axes[v0.axes + pos.x];
+            uint v = axes[v0.axes + draw.width + pos.y];
+            FragmentTexture t = render_texture();
+            uint packed = texel_swizzle(texels[t.offset + v * t.width + u],
+                                        t.order, t.swizzle);
+            vec4 colored;
+            colored.x = half_round(divide_255(float((packed >> 0u) & 255u)));
+            colored.y = half_round(divide_255(float((packed >> 8u) & 255u)));
+            colored.z = half_round(divide_255(float((packed >> 16u) & 255u)));
+            colored.w = half_round(divide_255(float((packed >> 24u) & 255u)));
+            src = colored;
+        } else {
+            src = sample_bilinear(render_texture(), v0, v1, v2, pos);
+        }
+        if (failed) { break; }
+        color = blend_pixel(color, src, draw.blend);
+        hits++;
+    }
+    if (hits > 0u && !failed) { image[index] = color; }
+    if (hits > 0u) { atomicAdd(stats[0], 1u); }
+    if (failed) { atomicOr(stats[1], 1u); }
+}

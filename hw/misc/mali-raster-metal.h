@@ -10,7 +10,7 @@
  * barycentric numerator and denominator are exactly representable in double.
  * This also makes the float conversion at nearest-texel boundaries identical.
  * With size zero, retain the raw coordinate for the fragment evaluator. */
-static bool gpu_metal_axis(const GPUTriangle *t, const GPUMetalTriangle *edges,
+static bool gpu_accel_axis(const GPUTriangle *t, const GPUAccelTriangle *edges,
                            const float uv[3], bool horizontal,
                            unsigned start, unsigned count,
                            unsigned wrap, unsigned size, bool unnormalized,
@@ -82,7 +82,7 @@ static bool gpu_metal_axis(const GPUTriangle *t, const GPUMetalTriangle *edges,
     return true;
 }
 
-static void gpu_metal_edges(const GPUTriangle *t, GPUMetalTriangle *out,
+static void gpu_accel_edges(const GPUTriangle *t, GPUAccelTriangle *out,
                             unsigned x, unsigned y)
 {
     for (unsigned a = 0; a < 3; a++) {
@@ -97,7 +97,7 @@ static void gpu_metal_edges(const GPUTriangle *t, GPUMetalTriangle *out,
 
 #include "mali-raster-render.h"
 
-static bool gpu_metal_fragment_draw(GPUExec *e, const GPUDraw *d,
+static bool gpu_accel_fragment_draw(GPUExec *e, const GPUDraw *d,
                                     const GPUFragmentProgram *program,
                                     const GPUTexture *texture,
                                     const uint32_t *words, uint8_t *image,
@@ -109,7 +109,7 @@ static bool gpu_metal_fragment_draw(GPUExec *e, const GPUDraw *d,
     if (!e->metal || !d->count || d->count > 2) { return false; }
     bool opaque = (gpu_u32(d->blend + 8) & 3) == 1;
     uint32_t equation = gpu_u32(d->blend + 4);
-    GPUMetalDraw draw = {.color = d->color, .tile_map = enabled != NULL};
+    GPUAccelDraw draw = {.color = d->color, .tile_map = enabled != NULL};
     if (d->textured) {
         unsigned preload = gpu_u32(d->state + 60);
         if (!program->direct_texture_export || !texture->nearest ||
@@ -117,7 +117,7 @@ static bool gpu_metal_fragment_draw(GPUExec *e, const GPUDraw *d,
                          (preload && !(preload & (1u << 9)))))) {
             return false;
         }
-        draw.mode = opaque ? GPU_METAL_TEXTURE : GPU_METAL_PREMULTIPLIED;
+        draw.mode = opaque ? GPU_DRAW_TEXTURE : GPU_DRAW_PREMULTIPLIED;
         draw.texture_width = texture->width;
         draw.order = texture->order;
         draw.swizzle = texture->swizzle;
@@ -125,7 +125,7 @@ static bool gpu_metal_fragment_draw(GPUExec *e, const GPUDraw *d,
         /* An independent lookup per channel handles all equations whose
          * RGB output does not depend on the previous pixel's alpha. */
         if (((equation >> 8) & 7) == 6 && (equation >> 28 & 7)) { return false; }
-        draw.mode = GPU_METAL_CONSTANT_BLEND;
+        draw.mode = GPU_DRAW_CONSTANT_BLEND;
     }
 
     unsigned x0 = last_x, y0 = last_y, x1 = first_x, y1 = first_y;
@@ -148,7 +148,7 @@ static bool gpu_metal_fragment_draw(GPUExec *e, const GPUDraw *d,
     draw.width = x1 - x0;
     draw.height = y1 - y0;
     size_t area = (size_t)draw.width * draw.height;
-    unsigned min_area = draw.mode == GPU_METAL_SOLID ? 65536 : 2048;
+    unsigned min_area = draw.mode == GPU_DRAW_SOLID ? 65536 : 2048;
     if (area < min_area || area > (count - *samples) * 2) { return false; }
 
     /* At most four axes of up to 4096 pixels each. Allocate only after
@@ -161,46 +161,46 @@ static bool gpu_metal_fragment_draw(GPUExec *e, const GPUDraw *d,
     bool done = false;
     for (unsigned i = 0; i < draw.count; i++) {
         const GPUTriangle *t = &d->tri[visible[i]];
-        GPUMetalTriangle *out = &draw.triangles[i];
-        gpu_metal_edges(t, out, x0, y0);
+        GPUAccelTriangle *out = &draw.triangles[i];
+        gpu_accel_edges(t, out, x0, y0);
         if (!axes) { continue; }
         int exponent;
         if (t->reciprocal_w[0] != t->reciprocal_w[1] ||
             t->reciprocal_w[0] != t->reciprocal_w[2] ||
             frexpf(t->reciprocal_w[0], &exponent) != 0.5f) { goto done; }
         out->u_offset = axis_count;
-        if (gpu_metal_axis(t, out, t->u, true, x0, draw.width, texture->wrap_s,
+        if (gpu_accel_axis(t, out, t->u, true, x0, draw.width, texture->wrap_s,
                            texture->width, texture->unnormalized, axes + axis_count)) {
             axis_count += draw.width;
-        } else if (gpu_metal_axis(t, out, t->u, false, y0, draw.height, texture->wrap_s,
+        } else if (gpu_accel_axis(t, out, t->u, false, y0, draw.height, texture->wrap_s,
                                   texture->width, texture->unnormalized, axes + axis_count)) {
             out->u_axis = 1;
             axis_count += draw.height;
         } else { goto done; }
         out->v_offset = axis_count;
-        if (gpu_metal_axis(t, out, t->v, false, y0, draw.height, texture->wrap_t,
+        if (gpu_accel_axis(t, out, t->v, false, y0, draw.height, texture->wrap_t,
                            texture->height, texture->unnormalized, axes + axis_count)) {
             out->v_axis = 1;
             axis_count += draw.height;
-        } else if (gpu_metal_axis(t, out, t->v, true, x0, draw.width, texture->wrap_t,
+        } else if (gpu_accel_axis(t, out, t->v, true, x0, draw.width, texture->wrap_t,
                                   texture->height, texture->unnormalized, axes + axis_count)) {
             axis_count += draw.width;
         } else { goto done; }
     }
-    if (draw.mode == GPU_METAL_CONSTANT_BLEND) {
+    if (draw.mode == GPU_DRAW_CONSTANT_BLEND) {
         lookup_data = lookup;
         for (unsigned v = 0; v < 256; v++) {
             uint32_t result = gpu_blend_pixel(d->blend, words, v * 0x01010101u);
             for (unsigned c = 0; c < 4; c++) { lookup[c * 256 + v] = (result >> (c * 8)) & 255; }
         }
-    } else if (draw.mode == GPU_METAL_PREMULTIPLIED) {
+    } else if (draw.mode == GPU_DRAW_PREMULTIPLIED) {
         lookup_data = lookup;
         for (unsigned v = 0; v < 256; v++) {
             uint16_t half = bi_float_to_half(bi_uint(v / 255.0f));
             lookup[v] = (uint32_t)(bi_float(bi_half_to_float(half)) * 0x1p18f);
         }
     }
-    done = gpu_metal_draw(e->metal, &draw, image + ((size_t)y0 * width + x0) * 4,
+    done = gpu_accel_draw(e->metal, &draw, image + ((size_t)y0 * width + x0) * 4,
                           width * 4, texture->pixels, (size_t)texture->width * texture->height * 4,
                           axes, axis_count * sizeof(*axes), enabled, lookup_data, pixels);
     if (done) { *samples = count; }
@@ -209,11 +209,11 @@ done:
     return done;
 }
 
-static bool gpu_metal_submit_program(GPUExec *e, const GPUDraw *d,
+static bool gpu_accel_submit_program(GPUExec *e, const GPUDraw *d,
                                      const GPUFragmentProgram *program,
-                                     const GPUMetalDraw *draw,
+                                     const GPUAccelDraw *draw,
                                      const GPUTexture *texture, const GPUTexture *texture2,
-                                     const GPUMetalTriangle *triangles,
+                                     const GPUAccelTriangle *triangles,
                                      const uint32_t *varyings, size_t varying_count,
                                      const GPUTileMap *tiles,
                                      uint8_t *image, unsigned width, uint32_t *pixels)
@@ -222,7 +222,7 @@ static bool gpu_metal_submit_program(GPUExec *e, const GPUDraw *d,
     if (!ir) { return false; }
     bool ok = false;
     if (gpu_fragment_lower(ir, program, d)) {
-        GPUMetalFragment fragment = {
+        GPUAccelFragment fragment = {
             .op_count = ir->count, .flags = gpu_u32(d->blend),
             .equation = gpu_u32(d->blend + 4), .opaque = (gpu_u32(d->blend + 8) & 3) == 1,
         };
@@ -232,14 +232,14 @@ static bool gpu_metal_submit_program(GPUExec *e, const GPUDraw *d,
         for (unsigned m = 0; m < 2; m++) {
             const GPUTexture *t = textures[m];
             if (!t || !t->pixels) { continue; }
-            fragment.texture[m] = (GPUMetalTexture){
+            fragment.texture[m] = (GPUAccelTexture){
                 offset, t->width, t->height, t->order, t->swizzle, t->wrap_s, t->wrap_t,
                 t->nearest | (t->unnormalized << 1),
             };
             offset += t->width * t->height;
             data[m] = t->pixels;
         }
-        ok = gpu_metal_shade(e->metal, draw, &fragment, ir->ops, ir->constants,
+        ok = gpu_accel_shade(e->metal, draw, &fragment, ir->ops, ir->constants,
                             ir->constant_count, data, varyings, varying_count, triangles,
                             tiles, image + ((size_t)draw->y * width + draw->x) * 4,
                             width * 4, pixels);
@@ -248,14 +248,14 @@ static bool gpu_metal_submit_program(GPUExec *e, const GPUDraw *d,
     return ok;
 }
 
-static bool gpu_metal_varyings(const GPUTriangle *t, GPUMetalTriangle *out,
-                               const GPUMetalDraw *draw, unsigned sets,
+static bool gpu_accel_varyings(const GPUTriangle *t, GPUAccelTriangle *out,
+                               const GPUAccelDraw *draw, unsigned sets,
                                uint32_t **buffer, size_t *used, size_t *capacity)
 {
     if (!sets) { return true; }
     unsigned width = out->maxx - out->minx + 1, height = out->maxy - out->miny + 1;
     unsigned x = draw->x + out->minx, y = draw->y + out->miny;
-    GPUMetalTriangle origin = *out;
+    GPUAccelTriangle origin = *out;
     int64_t bias[3];
     for (unsigned k = 0; k < 3; k++) {
         origin.edge[k] += out->dx[k] * out->minx + out->dy[k] * out->miny;
@@ -276,8 +276,8 @@ static bool gpu_metal_varyings(const GPUTriangle *t, GPUMetalTriangle *out,
             *capacity = needed;
         }
         uint32_t *data = *buffer + *used;
-        if (affine && gpu_metal_axis(t, &origin, u[m], true, x, width, 0, 0, false, data) &&
-            gpu_metal_axis(t, &origin, v[m], false, y, height, 0, 0, false, data + width)) {
+        if (affine && gpu_accel_axis(t, &origin, u[m], true, x, width, 0, 0, false, data) &&
+            gpu_accel_axis(t, &origin, v[m], false, y, height, 0, 0, false, data + width)) {
             out->varying[m] = *used | 0x80000000u;
             *used += axes;
             continue;
@@ -319,7 +319,7 @@ static bool gpu_metal_varyings(const GPUTriangle *t, GPUMetalTriangle *out,
     return true;
 }
 
-static bool gpu_metal_program_draw(GPUExec *e, const GPUDraw *d,
+static bool gpu_accel_program_draw(GPUExec *e, const GPUDraw *d,
                                    const GPUFragmentProgram *program,
                                    const GPUTexture *texture, const GPUTexture *texture2,
                                    uint8_t *image, unsigned width, unsigned first_x,
@@ -328,10 +328,10 @@ static bool gpu_metal_program_draw(GPUExec *e, const GPUDraw *d,
 {
     enum { MAX_TRIANGLES = 64 };
     if (!e->metal || !d->count || d->count > MAX_TRIANGLES) { return false; }
-    GPUMetalTriangle triangles[MAX_TRIANGLES] = {0};
+    GPUAccelTriangle triangles[MAX_TRIANGLES] = {0};
     GPURasterBounds bounds[MAX_TRIANGLES];
     unsigned visible[MAX_TRIANGLES];
-    GPUMetalDraw draw = {.x = last_x, .y = last_y, .tile_map = tiles != NULL};
+    GPUAccelDraw draw = {.x = last_x, .y = last_y, .tile_map = tiles != NULL};
     unsigned end_x = first_x, end_y = first_y;
     uint64_t count = 0;
     for (unsigned i = 0; i < d->count; i++) {
@@ -358,18 +358,18 @@ static bool gpu_metal_program_draw(GPUExec *e, const GPUDraw *d,
     bool ok = false;
     for (unsigned i = 0; i < draw.count; i++) {
         const GPUTriangle *t = &d->tri[visible[i]];
-        GPUMetalTriangle *out = &triangles[i];
+        GPUAccelTriangle *out = &triangles[i];
         GPURasterBounds b = bounds[i];
         out->minx = b.x0 - draw.x;
         out->miny = b.y0 - draw.y;
         out->maxx = b.x1 - draw.x;
         out->maxy = b.y1 - draw.y;
         out->varying[0] = out->varying[1] = UINT32_MAX;
-        gpu_metal_edges(t, out, draw.x, draw.y);
-        if (!gpu_metal_varyings(t, out, &draw, sets,
+        gpu_accel_edges(t, out, draw.x, draw.y);
+        if (!gpu_accel_varyings(t, out, &draw, sets,
                                 &varyings, &used, &capacity)) { goto done; }
     }
-    ok = gpu_metal_submit_program(e, d, program, &draw, texture, texture2, triangles,
+    ok = gpu_accel_submit_program(e, d, program, &draw, texture, texture2, triangles,
                                   varyings, used, tiles, image, width, pixels);
     if (ok) { *samples += count; }
 done:
@@ -377,7 +377,7 @@ done:
     return ok;
 }
 
-static bool gpu_metal_pre_frame(GPUExec *e, const GPUDraw *d,
+static bool gpu_accel_pre_frame(GPUExec *e, const GPUDraw *d,
                                 const GPUFragmentProgram *program,
                                 const GPUTexture *texture, uint8_t *image,
                                 unsigned width, unsigned x0, unsigned y0,
@@ -394,9 +394,9 @@ static bool gpu_metal_pre_frame(GPUExec *e, const GPUDraw *d,
                                  words, d->textured ? texture : NULL, 0, 0, x0, y0)) {
         return false;
     }
-    GPUMetalDraw draw = {
+    GPUAccelDraw draw = {
         .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0,
-        .count = 1, .mode = GPU_METAL_RELOAD, .texture_width = texture->width,
+        .count = 1, .mode = GPU_DRAW_RELOAD, .texture_width = texture->width,
         .order = texture->order, .swizzle = texture->swizzle, .tile_map = tiles != NULL,
     };
     uint32_t pixels;
@@ -404,18 +404,18 @@ static bool gpu_metal_pre_frame(GPUExec *e, const GPUDraw *d,
                     program->export_format == 1 && (gpu_u32(d->blend + 8) & 3) == 1 &&
                     (gpu_u32(d->state + 48) & 0x880u) == 0x880u &&
                     gpu_fragment_identity_export_mode(program, true);
-    if (!identity || !gpu_metal_draw(e->metal, &draw, image + ((size_t)y0 * width + x0) * 4,
+    if (!identity || !gpu_accel_draw(e->metal, &draw, image + ((size_t)y0 * width + x0) * 4,
                                      width * 4, texture->pixels,
                                      (size_t)texture->width * texture->height * 4,
                                      NULL, 0, tiles, NULL, &pixels)) {
         draw.count = 0;
-        if (!gpu_metal_submit_program(e, d, program, &draw, texture, NULL, NULL,
+        if (!gpu_accel_submit_program(e, d, program, &draw, texture, NULL, NULL,
                                       NULL, 0, tiles, image, width, &pixels)) {
             return false;
         }
     }
     e->raster_pixels += pixels;
-    e->metal_pixels += pixels;
+    e->accel_pixels += pixels;
     e->shader_tuples += pixels * program->tuple_count;
     return true;
 }

@@ -179,7 +179,16 @@ system_ss.add(when: 'CONFIG_TCC_ADC', if_true: files('tcc_adc.c'))
 system_ss.add(when: 'CONFIG_TCC_JPU', if_true: files('tcc_jpu.c'))
 system_ss.add(when: 'CONFIG_TCC_CM4', if_true: files('tcc_cm4_config.c', 'tcc_cm4_aes.c'))
 system_ss.add(when: 'CONFIG_MALI_G51', if_true: files('mali_g51.c'))
-if host_os == 'darwin' and host_machine.cpu_family() == 'aarch64'
+if mali_vulkan.found()
+  subdir('vulkan')
+  mali_vulkan_inc = declare_dependency(
+    include_directories: include_directories('vulkan'),
+    dependencies: mali_vulkan)
+  system_ss.add(when: 'CONFIG_MALI_G51', if_true: [
+    files('mali-g51-vulkan.c'),
+    mali_vulkan_inc,
+  ])
+elif have_mali_metal
   system_ss.add(when: 'CONFIG_MALI_G51', if_true: [
     files('mali-g51-metal.m'),
     dependency('appleframeworks', modules: ['Foundation', 'Metal']),

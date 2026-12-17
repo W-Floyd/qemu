@@ -26,10 +26,10 @@
 #include "system/dma.h"
 #include "system/address-spaces.h"
 #include "system/memory_cached.h"
-/* Fragment rendering through Metal on Apple Silicon hosts; MALI_GPU_METAL=0
- * in the environment selects the CPU renderer. */
-#if defined(__APPLE__) && defined(__aarch64__)
-#define MALI_GPU_METAL
+/* Fragment rendering through Vulkan compute, or Metal on Apple Silicon hosts
+ * without Vulkan; MALI_GPU_ACCEL=0 selects the CPU renderer. */
+#if defined(CONFIG_MALI_GPU_METAL) || defined(CONFIG_MALI_GPU_VULKAN)
+#define MALI_GPU_ACCEL
 #endif
 #include "mali-exec.h"
 
@@ -139,8 +139,8 @@ struct MaliG51State {
     GPUJob jobs[JS_SLOTS];
     unsigned fifo[JS_SLOTS], queued;
     bool debug_hold;
-#ifdef MALI_GPU_METAL
-    GPUMetal *metal;
+#ifdef MALI_GPU_ACCEL
+    GPUAccel *metal;
 #endif
     QemuThread worker;
     QemuMutex framebuffer_lock;
@@ -418,11 +418,11 @@ static void gpu_publish_result(MaliG51State *s, unsigned slot)
                   slot, result, head, exec->bytes_written,
                   exec->fault_status, exec->fault_va, exec->vertex_invocations, exec->shader_tuples,
                   exec->tiler_triangles, exec->raster_pixels);
-#ifdef MALI_GPU_METAL
-    if (exec->metal_pixels || exec->metal_clears) {
+#ifdef MALI_GPU_ACCEL
+    if (exec->accel_pixels || exec->accel_clears) {
         qemu_log_mask(LOG_UNIMP,
-                      "mali-g51-metal: slot=%u pixels=%u render-pixels=%u clears=%u\n",
-                      slot, exec->metal_pixels, exec->metal_render_pixels, exec->metal_clears);
+                      "mali-g51-accel: slot=%u pixels=%u render-pixels=%u clears=%u\n",
+                      slot, exec->accel_pixels, exec->accel_render_pixels, exec->accel_clears);
     }
 #endif
     if (result == 0x40) {
@@ -511,7 +511,7 @@ static void gpu_start(MaliG51State *s, unsigned slot)
     *job = (GPUJob){
         .exec = {
             .pipeline = &s->pipeline,
-#ifdef MALI_GPU_METAL
+#ifdef MALI_GPU_ACCEL
             .metal = s->metal,
 #endif
             .io = gpu_physical_io,
@@ -1110,9 +1110,9 @@ static void identity_realize(DeviceState *dev, Error **errp)
     s->complete_bh = qemu_bh_new(gpu_complete, s);
     s->vm_change = qemu_add_vm_change_state_handler(gpu_vm_change, s);
     s->worker_stop = false;
-#ifdef MALI_GPU_METAL
-    if (g_strcmp0(g_getenv("MALI_GPU_METAL"), "0")) {
-        s->metal = gpu_metal_create();
+#ifdef MALI_GPU_ACCEL
+    if (g_strcmp0(g_getenv("MALI_GPU_ACCEL"), "0")) {
+        s->metal = gpu_accel_create();
     }
 #endif
     qemu_thread_create(&s->worker, "mali-g51", gpu_worker, s, QEMU_THREAD_JOINABLE);
@@ -1128,8 +1128,8 @@ static void identity_unrealize(DeviceState *dev)
         qemu_cond_signal(&s->worker_wake);
     }
     qemu_thread_join(&s->worker);
-#ifdef MALI_GPU_METAL
-    gpu_metal_destroy(s->metal);
+#ifdef MALI_GPU_ACCEL
+    gpu_accel_destroy(s->metal);
     s->metal = NULL;
 #endif
     qemu_bh_delete(s->complete_bh);

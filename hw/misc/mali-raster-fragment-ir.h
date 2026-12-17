@@ -13,7 +13,7 @@ typedef struct GPUFragmentIR {
         unsigned op, bits, dst, operands, results;
         int src[4];
     } ssa[GPU_FRAGMENT_MAX_OPS];
-    GPUMetalFragmentOp ops[GPU_FRAGMENT_MAX_OPS];
+    GPUAccelFragmentOp ops[GPU_FRAGMENT_MAX_OPS];
     uint32_t constants[GPU_FRAGMENT_MAX_CONSTANTS];
     unsigned count, values, constant_count, uniform_words;
     bool failed;
@@ -116,7 +116,7 @@ static bool gpu_ir_allocate(GPUFragmentIR *ir)
         }
     }
     for (unsigned i = 0; i < ir->count; i++) {
-        GPUMetalFragmentOp *out = &ir->ops[i];
+        GPUAccelFragmentOp *out = &ir->ops[i];
         out->op = ir->ssa[i].op;
         out->bits = ir->ssa[i].bits;
         out->src = 0;

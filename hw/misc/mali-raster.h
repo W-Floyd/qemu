@@ -1117,7 +1117,7 @@ static inline float gpu_interpolate_varying(double a, double b, double c,
     return (float)((a * values[0] + b * values[1] + c * values[2]) / sum);
 }
 
-#ifdef MALI_GPU_METAL
+#ifdef MALI_GPU_ACCEL
 #include "mali-raster-metal.h"
 #endif
 
@@ -1173,9 +1173,9 @@ static bool gpu_pre_frame(GPUExec *e, const uint8_t *fb, unsigned index,
     if (last_x > (max & 65535) + 1) { last_x = (max & 65535) + 1; }
     if (first_y < (min >> 16)) { first_y = min >> 16; }
     if (last_y > (max >> 16) + 1) { last_y = (max >> 16) + 1; }
-#ifdef MALI_GPU_METAL
+#ifdef MALI_GPU_ACCEL
     if (!texture.r16f &&
-        gpu_metal_pre_frame(e, &d, program, &texture, image, width, first_x, first_y,
+        gpu_accel_pre_frame(e, &d, program, &texture, image, width, first_x, first_y,
                             last_x, last_y, tiles)) {
         ok = true;
         goto done;
@@ -1244,8 +1244,8 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     shader.io = gpu_store_read; shader.check = gpu_store_check; shader.opaque = &overlay;
     shader.shader_tuples = 0;
     shader.raster_pixels = 0;
-#ifdef MALI_GPU_METAL
-    shader.metal_pixels = 0;
+#ifdef MALI_GPU_ACCEL
+    shader.accel_pixels = 0;
 #endif
     /* The shader copy inherits the entry stage. Propagate its stage at done
      * only when a loader refined it; a guest-memory fault leaves the entry
@@ -1427,18 +1427,18 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
          * Adjacent pixels with identical texels reuse the same export. */
         bool reuse_export = !program->has_varying && !program->has_filtered_sample;
         bool opaque = (gpu_u32(d->blend + 8) & 3) == 1;
-#ifdef MALI_GPU_METAL
+#ifdef MALI_GPU_ACCEL
         uint32_t pixels;
         if (!d->scalar_preload && !texture.r16f && !texture2.r16f &&
             (gpu_render_draw(e, d, program, &texture, image, width, first_x, first_y,
                             last_x, last_y, enabled, &samples, &pixels) ||
-            gpu_metal_fragment_draw(e, d, program, &texture, output_words, image,
+            gpu_accel_fragment_draw(e, d, program, &texture, output_words, image,
                                     width, first_x, first_y, last_x, last_y,
                                     enabled, &samples, &pixels) ||
-            gpu_metal_program_draw(e, d, program, &texture, &texture2, image, width,
+            gpu_accel_program_draw(e, d, program, &texture, &texture2, image, width,
                                    first_x, first_y, last_x, last_y, enabled, &samples, &pixels))) {
             e->raster_pixels += pixels;
-            e->metal_pixels += pixels;
+            e->accel_pixels += pixels;
             if (d->textured) { shader.shader_tuples += pixels * program->tuple_count; }
             continue;
         }
@@ -1613,8 +1613,8 @@ done:
     if (framebuffer_locked) { e->framebuffer_write(e->opaque, false); }
     e->shader_tuples += shader.shader_tuples;
     e->raster_pixels += shader.raster_pixels;
-#ifdef MALI_GPU_METAL
-    e->metal_pixels += shader.metal_pixels;
+#ifdef MALI_GPU_ACCEL
+    e->accel_pixels += shader.accel_pixels;
 #endif
     if (shader.fault_status) {
         e->fault_status = shader.fault_status;

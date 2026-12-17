@@ -2,7 +2,7 @@
 /* Ported from a model published under the same licence. */
 #define GPU_METAL_SOURCE(...) #__VA_ARGS__
 
-static const char gpu_metal_source[] =
+static const char gpu_accel_source[] =
     "#include <metal_stdlib>\n"
     GPU_METAL_SOURCE(
 using namespace metal;
@@ -131,7 +131,7 @@ kernel void draw_pixels(device uint *image [[buffer(0)]],
 );
 #define GPU_METAL_ENUM(name) "GPU_F_" #name ","
 #define GPU_METAL_STRING(value) GPU_METAL_SOURCE(value)
-static const char gpu_metal_fragment_source[] =
+static const char gpu_accel_fragment_source[] =
     "enum { GPU_F_INVALID," GPU_FRAGMENT_OPS(GPU_METAL_ENUM) "};\n"
     "#define GPU_FRAGMENT_REGISTERS " GPU_METAL_STRING(GPU_FRAGMENT_REGISTERS) "\n"
 #include "mali-g51-metal-blend.h"
