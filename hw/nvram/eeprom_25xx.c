@@ -46,6 +46,7 @@
 #include "hw/core/qdev-properties-system.h"
 #include "system/block-backend.h"
 #include "migration/vmstate.h"
+#include "system/runstate.h"
 #include "qom/object.h"
 #include "trace.h"
 
@@ -76,6 +77,7 @@ struct EEPROM25xxState {
     uint8_t ins;
     uint8_t sr;         /* SRWD, BP1, BP0 and WEL; WIP is never set */
     bool wrote;         /* the array changed in this instruction */
+    VMChangeStateEntry *post_load;
 };
 
 static void ee25_sync(EEPROM25xxState *s)
@@ -237,10 +239,26 @@ static void ee25_set_contents(Object *obj, const char *value, Error **errp)
     ee25_sync(s);
 }
 
-/* The array is the loaded machine's: the drive follows it */
+static void ee25_post_load_sync(void *opaque, bool running, RunState state)
+{
+    EEPROM25xxState *s = opaque;
+
+    qemu_del_vm_change_state_handler(s->post_load);
+    s->post_load = NULL;
+    ee25_sync(s);
+}
+
+/*
+ * The array is the loaded machine's: the drive follows it, once the VM
+ * runs. loadvm drains the block layer, so a write from here never completes.
+ */
 static int ee25_post_load(void *opaque, int version_id)
 {
-    ee25_sync(opaque);
+    EEPROM25xxState *s = opaque;
+
+    if (!s->post_load) {
+        s->post_load = qemu_add_vm_change_state_handler(ee25_post_load_sync, s);
+    }
     return 0;
 }
 
