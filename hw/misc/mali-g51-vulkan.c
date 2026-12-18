@@ -6,6 +6,7 @@
 #include "qemu/osdep.h"
 #include <stdlib.h>
 #include <string.h>
+#include "qemu/thread.h"
 
 #include "mali-g51-accel.h"
 
@@ -14,9 +15,24 @@
 #include "vulkan-clear.h"
 #include "vulkan-draw.h"
 #include "vulkan-shade.h"
+#include "vulkan-shade-spec.h"
 #include "vulkan-render.h"
 
 enum { GPU_RENDER_PROGRAMS = 32 };
+/* SPEC_OPS in shade.comp */
+enum { GPU_SHADE_SPEC_OPS = 16, GPU_SHADE_PIPELINES = 64 };
+
+/* Specialization constants of shade.comp's SHADE_SPECIALIZED variant. */
+typedef struct GPUShadeKey {
+    uint32_t op_count, edge32;
+    GPUAccelFragmentOp ops[GPU_SHADE_SPEC_OPS];
+} GPUShadeKey;
+
+typedef struct GPUShadePipeline {
+    GPUShadeKey key;
+    VkPipeline pipeline;
+    bool failed;
+} GPUShadePipeline;
 
 struct GPUAccelProgram {
     void *clauses;
@@ -47,6 +63,15 @@ struct GPUAccel {
     size_t clear_size;
     GPUAccelProgram programs[GPU_RENDER_PROGRAMS];
     unsigned program_count;
+    /* Specialized shade pipelines take ~0.35 s each to build, so a thread
+     * builds them while the interpreting pipeline covers the draws. */
+    VkShaderModule shade_spec_module;
+    GPUShadePipeline shade[GPU_SHADE_PIPELINES];
+    unsigned shade_count;
+    QemuMutex shade_lock;
+    QemuCond shade_wake;
+    QemuThread shade_thread;
+    bool shade_thread_started, shade_stop;
 };
 
 static VkDeviceSize gpu_accel_align(VkDeviceSize size)
@@ -168,12 +193,136 @@ static void *gpu_accel_map(void *host)
     return host;
 }
 
+static void *gpu_accel_shade_compiler(void *opaque)
+{
+    GPUAccel *metal = opaque;
+    VkSpecializationMapEntry entries[sizeof(GPUShadeKey) / 4];
+    for (unsigned i = 0; i < ARRAY_SIZE(entries); i++) {
+        entries[i] = (VkSpecializationMapEntry){i, i * 4, 4};
+    }
+    qemu_mutex_lock(&metal->shade_lock);
+    while (!metal->shade_stop) {
+        GPUShadePipeline *p = NULL;
+        for (unsigned i = 0; i < metal->shade_count && !p; i++) {
+            if (!metal->shade[i].pipeline && !metal->shade[i].failed) {
+                p = &metal->shade[i];
+            }
+        }
+        if (!p) {
+            qemu_cond_wait(&metal->shade_wake, &metal->shade_lock);
+            continue;
+        }
+        GPUShadeKey key = p->key;
+        qemu_mutex_unlock(&metal->shade_lock);
+        VkSpecializationInfo spec = {
+            .mapEntryCount = ARRAY_SIZE(entries),
+            .pMapEntries = entries,
+            .dataSize = sizeof(key),
+            .pData = &key,
+        };
+        VkComputePipelineCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = metal->shade_spec_module,
+                .pName = "main",
+                .pSpecializationInfo = &spec,
+            },
+            .layout = metal->pipeline_layout,
+        };
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        bool ok = vkCreateComputePipelines(metal->device, VK_NULL_HANDLE, 1, &info, NULL,
+                                           &pipeline) == VK_SUCCESS;
+        qemu_mutex_lock(&metal->shade_lock);
+        p->pipeline = ok ? pipeline : VK_NULL_HANDLE;
+        p->failed = !ok;
+    }
+    qemu_mutex_unlock(&metal->shade_lock);
+    return NULL;
+}
+
+/* The pipeline specialized to key, or the interpreting one until it is built. */
+static VkPipeline gpu_accel_shade_pipeline(GPUAccel *metal, const GPUShadeKey *key)
+{
+    if (!metal->shade_spec_module || key->op_count > GPU_SHADE_SPEC_OPS) {
+        return metal->pipeline_shade;
+    }
+    VkPipeline pipeline = metal->pipeline_shade;
+    qemu_mutex_lock(&metal->shade_lock);
+    unsigned i;
+    for (i = 0; i < metal->shade_count; i++) {
+        if (!memcmp(&metal->shade[i].key, key, sizeof(*key))) {
+            break;
+        }
+    }
+    if (i < metal->shade_count) {
+        if (metal->shade[i].pipeline) {
+            pipeline = metal->shade[i].pipeline;
+        }
+    } else if (i < GPU_SHADE_PIPELINES) {
+        metal->shade[i] = (GPUShadePipeline){.key = *key};
+        metal->shade_count++;
+        if (!metal->shade_thread_started) {
+            metal->shade_thread_started = true;
+            qemu_thread_create(&metal->shade_thread, "mali-g51-shade",
+                               gpu_accel_shade_compiler, metal, QEMU_THREAD_JOINABLE);
+        }
+        qemu_cond_signal(&metal->shade_wake);
+    }
+    qemu_mutex_unlock(&metal->shade_lock);
+    return pipeline;
+}
+
+static uint64_t gpu_accel_gcd(uint64_t a, uint64_t b)
+{
+    while (b) {
+        uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+/* Divide each edge function by the gcd of its steps, rounding the constant
+ * down: the sign at every pixel, all the shader tests, is unchanged, and
+ * the values usually shrink to fit int32. Returns whether they all do over
+ * the triangle's bounds, where the extremes of a linear function lie at
+ * the corners. */
+static bool gpu_accel_reduce_edges(GPUAccelTriangle *t)
+{
+    bool fit = true;
+    for (unsigned k = 0; k < 3; k++) {
+        uint64_t g = gpu_accel_gcd(t->dx[k] < 0 ? -(uint64_t)t->dx[k] : t->dx[k],
+                                   t->dy[k] < 0 ? -(uint64_t)t->dy[k] : t->dy[k]);
+        if (!g) {
+            t->edge[k] = t->edge[k] >= 0 ? 0 : -1;
+        } else if (g > 1) {
+            int64_t q = t->edge[k] / (int64_t)g;
+            if (t->edge[k] % (int64_t)g < 0) {
+                q--;
+            }
+            t->edge[k] = q;
+            t->dx[k] /= (int64_t)g;
+            t->dy[k] /= (int64_t)g;
+        }
+        for (unsigned c = 0; c < 4; c++) {
+            int64_t x = c & 1 ? t->maxx : t->minx, y = c & 2 ? t->maxy : t->miny;
+            int64_t v = t->edge[k] + t->dx[k] * x + t->dy[k] * y;
+            fit = fit && v >= INT32_MIN && v <= INT32_MAX;
+        }
+    }
+    return fit;
+}
+
 GPUAccel *gpu_accel_create(void)
 {
     GPUAccel *metal = calloc(1, sizeof(*metal));
     if (!metal) {
         return NULL;
     }
+    qemu_mutex_init(&metal->shade_lock);
+    qemu_cond_init(&metal->shade_wake);
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .apiVersion = VK_API_VERSION_1_1,
@@ -398,6 +547,15 @@ GPUAccel *gpu_accel_create(void)
             return NULL;
         }
     }
+    VkShaderModuleCreateInfo spec_info = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(gpu_vulkan_shade_spec_spv),
+        .pCode = gpu_vulkan_shade_spec_spv,
+    };
+    if (vkCreateShaderModule(metal->device, &spec_info, NULL,
+                             &metal->shade_spec_module) != VK_SUCCESS) {
+        metal->shade_spec_module = VK_NULL_HANDLE;
+    }
     return metal;
 }
 
@@ -409,8 +567,23 @@ void gpu_accel_destroy(GPUAccel *metal)
     for (unsigned i = 0; i < metal->program_count; i++) {
         free(metal->programs[i].clauses);
     }
+    if (metal->shade_thread_started) {
+        qemu_mutex_lock(&metal->shade_lock);
+        metal->shade_stop = true;
+        qemu_cond_signal(&metal->shade_wake);
+        qemu_mutex_unlock(&metal->shade_lock);
+        qemu_thread_join(&metal->shade_thread);
+    }
     if (metal->device) {
         vkDeviceWaitIdle(metal->device);
+        for (unsigned i = 0; i < metal->shade_count; i++) {
+            if (metal->shade[i].pipeline) {
+                vkDestroyPipeline(metal->device, metal->shade[i].pipeline, NULL);
+            }
+        }
+        if (metal->shade_spec_module) {
+            vkDestroyShaderModule(metal->device, metal->shade_spec_module, NULL);
+        }
         if (metal->pipeline_clear) {
             vkDestroyPipeline(metal->device, metal->pipeline_clear, NULL);
         }
@@ -458,6 +631,8 @@ void gpu_accel_destroy(GPUAccel *metal)
     if (metal->instance) {
         vkDestroyInstance(metal->instance, NULL);
     }
+    qemu_cond_destroy(&metal->shade_wake);
+    qemu_mutex_destroy(&metal->shade_lock);
     free(metal);
 }
 
@@ -665,8 +840,14 @@ bool gpu_accel_shade(GPUAccel *metal, const GPUAccelDraw *draw,
     stats[0] = stats[1] = 0;
     memcpy(input + ops_offset, ops, fragment->op_count * sizeof(*ops));
     memcpy(input + constants_offset, constants, constant_count * sizeof(*constants));
-    if (draw->count) {
-        memcpy(input + triangles_offset, triangles, draw->count * sizeof(*triangles));
+    GPUShadeKey key = {.op_count = fragment->op_count, .edge32 = 1};
+    if (key.op_count <= GPU_SHADE_SPEC_OPS) {
+        memcpy(key.ops, ops, key.op_count * sizeof(*ops));
+    }
+    GPUAccelTriangle *reduced = (GPUAccelTriangle *)(input + triangles_offset);
+    for (unsigned i = 0; i < draw->count; i++) {
+        reduced[i] = triangles[i];
+        key.edge32 &= gpu_accel_reduce_edges(&reduced[i]);
     }
     for (unsigned y = 0; y < draw->height; y++) {
         memcpy(scratch + y * row_size, image + y * stride, row_size);
@@ -683,7 +864,8 @@ bool gpu_accel_shade(GPUAccel *metal, const GPUAccelDraw *draw,
     in[7] = (GPUAccelBinding){metal->input, ops_offset, fragment->op_count * sizeof(*ops)};
     in[8] = (GPUAccelBinding){metal->input, constants_offset, constant_count * sizeof(*constants)};
     in[9] = (GPUAccelBinding){metal->input, triangles_offset, (draw->count ? draw->count : 1) * sizeof(*triangles)};
-    if (!gpu_accel_submit(metal, metal->pipeline_shade, in, draw->width, draw->height,
+    VkPipeline pipeline = gpu_accel_shade_pipeline(metal, &key);
+    if (!gpu_accel_submit(metal, pipeline, in, draw->width, draw->height,
                           NULL, 0) || stats[1]) {
         return false;
     }

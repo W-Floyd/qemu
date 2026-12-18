@@ -249,59 +249,111 @@ uint fragment_value(uint index, uint regs[GPU_FRAGMENT_REGISTERS])
     return (index & 128u) != 0u ? constants[index & 127u] : regs[index];
 }
 
+/* Registers written by one op, starting at its dst. */
+uint fragment_width(uint op, uint bits)
+{
+    if (op == GPU_F_VARYING) { return bits != 0u ? 1u : 2u; }
+    if (op == GPU_F_SAMPLE) { return (bits & 1u) != 0u ? 4u : 2u; }
+    if (op == GPU_F_PRELOAD) { return (bits & 2u) != 0u ? 4u : 2u; }
+    if (op == GPU_F_FETCH) { return 4u; }
+    if (op == GPU_F_ATEST || op == GPU_F_EXPORT) { return 0u; }
+    return 1u;
+}
+
+/* Everything but register access, so the specialized steps can share it. */
+uvec4 fragment_op(uint op, uint bits, uvec4 src, vec4 uv, uvec2 pos,
+                  inout uint color, inout bool failed)
+{
+    uvec4 result = uvec4(0u);
+    if (op == GPU_F_HADD || op == GPU_F_HFMA) {
+        result.x = half_alu(op, bits, src.xyz, failed);
+    } else if (op == GPU_F_VARYING) {
+        failed = failed || ((src.x >> 16u) != 0u);
+        uvec2 raw = floatBitsToUint(uv.xy);
+        result.xy = bits != 0u
+            ? uvec2(float_to_half(raw.x) | (float_to_half(raw.y) << 16u), 0u) : raw;
+    } else if (op == GPU_F_SAMPLE || op == GPU_F_PRELOAD) {
+        bool preload = op == GPU_F_PRELOAD;
+        uint index = preload ? bits & 1u : 0u;
+        bool f32 = (bits & (preload ? 2u : 1u)) != 0u;
+        vec2 coord = preload ? (index != 0u ? uv.zw : uv.xy)
+                             : uintBitsToFloat(src.xy);
+        result = sample_texture(state.texture[index], coord, f32, failed);
+    } else if (op == GPU_F_FETCH) {
+        FragmentTexture texture = state.texture[0];
+        if (src.x >= texture.width || src.y >= texture.height || src.w != 0u ||
+            (src.z != 0xf4186800u && src.z != 0xf418600cu)) {
+            failed = true;
+            return result;
+        }
+        uint rgba = read_texel(texture, int(src.x), int(src.y));
+        for (uint c = 0u; c < 4u; c++) {
+            result[c] = divide_255(float((rgba >> (8u * c)) & 255u));
+        }
+    } else if (op == GPU_F_POSITION) {
+        result.x = pos.x | (pos.y << 16u);
+    } else if (op == GPU_F_ATEST) {
+        failed = failed || src.x != 0xffffffffu;
+    } else if (op == GPU_F_EXPORT) {
+        color = fragment_color(src, bits != 0u, color, failed);
+    } else {
+        result.x = scalar_alu(op, bits, src, failed);
+    }
+    return result;
+}
+
+void fragment_step(uint op, uint bits, uint dst, uint srcs, vec4 uv, uvec2 pos,
+                   inout uint color, inout uint regs[GPU_FRAGMENT_REGISTERS], inout bool failed)
+{
+    uvec4 src;
+    for (uint k = 0u; k < 4u; k++) {
+        src[k] = fragment_value((srcs >> (8u * k)) & 255u, regs);
+    }
+    uvec4 result = fragment_op(op, bits, src, uv, pos, color, failed);
+    uint n = fragment_width(op, bits);
+    for (uint k = 0u; k < 4u; k++) {
+        if (k < n) { regs[dst + k] = result[k]; }
+    }
+}
+
+#ifdef SHADE_SPECIALIZED
+/* This variant carries one program's ops as specialization constants, so the
+ * register file resolves to fixed slots instead of a dynamically indexed
+ * array. Longer programs take the interpreting variant. */
+layout(constant_id = 0) const uint SPEC_OP_COUNT = 0u;
+/* Every edge value over each triangle's bounds fits in int32, so wrapping
+ * 32-bit arithmetic gives the exact result. */
+layout(constant_id = 1) const uint SPEC_EDGE32 = 0u;
+#define SPEC_OP_DECL(i) \
+    layout(constant_id = 2 + 4 * i) const uint SPEC_OP_##i = 0u; \
+    layout(constant_id = 3 + 4 * i) const uint SPEC_BITS_##i = 0u; \
+    layout(constant_id = 4 + 4 * i) const uint SPEC_DST_##i = 0u; \
+    layout(constant_id = 5 + 4 * i) const uint SPEC_SRC_##i = 0u;
+/* GPU_SHADE_SPEC_OPS in mali-g51-vulkan.c */
+#define SPEC_OPS(X) \
+    X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
+SPEC_OPS(SPEC_OP_DECL)
+#define SPEC_STEP(i) \
+    if (i < SPEC_OP_COUNT && !failed) { \
+        fragment_step(SPEC_OP_##i, SPEC_BITS_##i, SPEC_DST_##i, SPEC_SRC_##i, \
+                      uv, pos, color, regs, failed); \
+    }
+#else
+const uint SPEC_EDGE32 = 0u;
+#endif
+
 uint run_fragment(vec4 uv, uvec2 pos, uint color, inout bool failed)
 {
     uint regs[GPU_FRAGMENT_REGISTERS];
     for (uint i = 0u; i < GPU_FRAGMENT_REGISTERS; i++) { regs[i] = 0u; }
+#ifdef SHADE_SPECIALIZED
+    SPEC_OPS(SPEC_STEP)
+#else
     for (uint i = 0u; i < state.op_count && !failed; i++) {
         FragmentOp t = ops[i];
-        uvec4 src;
-        for (uint k = 0u; k < 4u; k++) {
-            src[k] = fragment_value((t.src >> (8u * k)) & 255u, regs);
-        }
-        uvec4 result;
-        uint n = 1u;
-        if (t.op == GPU_F_HADD || t.op == GPU_F_HFMA) {
-            result.x = half_alu(t.op, t.bits, src.xyz, failed);
-        } else if (t.op == GPU_F_VARYING) {
-            failed = failed || ((src.x >> 16u) != 0u);
-            uvec2 raw = floatBitsToUint(uv.xy);
-            n = t.bits != 0u ? 1u : 2u;
-            result.xy = t.bits != 0u
-                ? uvec2(float_to_half(raw.x) | (float_to_half(raw.y) << 16u), 0u) : raw;
-        } else if (t.op == GPU_F_SAMPLE || t.op == GPU_F_PRELOAD) {
-            bool preload = t.op == GPU_F_PRELOAD;
-            uint index = preload ? t.bits & 1u : 0u;
-            bool f32 = (t.bits & (preload ? 2u : 1u)) != 0u;
-            vec2 coord = preload ? (index != 0u ? uv.zw : uv.xy)
-                                 : uintBitsToFloat(src.xy);
-            result = sample_texture(state.texture[index], coord, f32, failed);
-            n = f32 ? 4u : 2u;
-        } else if (t.op == GPU_F_FETCH) {
-            FragmentTexture texture = state.texture[0];
-            if (src.x >= texture.width || src.y >= texture.height || src.w != 0u ||
-                (src.z != 0xf4186800u && src.z != 0xf418600cu)) {
-                failed = true;
-                return color;
-            }
-            uint rgba = read_texel(texture, int(src.x), int(src.y));
-            for (uint c = 0u; c < 4u; c++) {
-                result[c] = divide_255(float((rgba >> (8u * c)) & 255u));
-            }
-            n = 4u;
-        } else if (t.op == GPU_F_POSITION) {
-            result.x = pos.x | (pos.y << 16u);
-        } else if (t.op == GPU_F_ATEST) {
-            failed = failed || src.x != 0xffffffffu;
-            continue;
-        } else if (t.op == GPU_F_EXPORT) {
-            color = fragment_color(src, t.bits != 0u, color, failed);
-            continue;
-        } else {
-            result.x = scalar_alu(t.op, t.bits, src, failed);
-        }
-        for (uint k = 0u; k < n; k++) { regs[t.dst + k] = result[k]; }
+        fragment_step(t.op, t.bits, t.dst, t.src, uv, pos, color, regs, failed);
     }
+#endif
     return color;
 }
 
@@ -346,9 +398,14 @@ void main()
             }
             bool covered = true;
             for (uint a = 0u; a < 3u; a++) {
-                int64_t e = t.edge[a] + t.dx[a] * int64_t(pos.x) +
-                            t.dy[a] * int64_t(pos.y);
-                covered = covered && e >= int64_t(0);
+                if (SPEC_EDGE32 != 0u) {
+                    uint e = uint(t.edge[a]) + uint(t.dx[a]) * pos.x + uint(t.dy[a]) * pos.y;
+                    covered = covered && int(e) >= 0;
+                } else {
+                    int64_t e = t.edge[a] + t.dx[a] * int64_t(pos.x) +
+                                t.dy[a] * int64_t(pos.y);
+                    covered = covered && e >= int64_t(0);
+                }
             }
             if (!covered) { continue; }
             uvec2 corner = uvec2(t.minx, t.miny);

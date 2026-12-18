@@ -3,7 +3,8 @@
 #
 # Compile a GLSL compute shader to SPIR-V with glslc and emit it as a C
 # array.  glslc's -mfmt=c output is a bare initializer list, so the
-# identifier and storage class are added here.
+# identifier and storage class are added here. Arguments after the name go
+# to glslc after the defaults.
 
 import subprocess
 import sys
@@ -14,7 +15,7 @@ def main(args):
     result = subprocess.run(
         [glslc, '--target-env=vulkan1.1', '-fshader-stage=compute', '-O',
          '-I' + (source.rpartition('/')[0] or '.'), '-mfmt=c',
-         '-o', '-', source],
+         '-o', '-'] + args[5:] + [source],
         check=True, capture_output=True)
     words = result.stdout.decode('ascii').strip().rstrip(';')
     if words.startswith('{') and words.endswith('}'):
