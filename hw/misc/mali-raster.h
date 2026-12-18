@@ -922,26 +922,73 @@ static bool gpu_record_raster_write(GPUExec *e, GPURasterWrite *writes,
     return true;
 }
 
-static uint32_t gpu_swizzle(uint32_t color, uint32_t format)
+/*
+ * A format's channel swizzle, decoded once: each output byte is either an
+ * input byte (shift) or a constant 0 or 255 (constant, shift -1).
+ */
+typedef struct GPUSwizzle {
+    bool identity;
+    bool swap_rb;   /* BGRA <-> RGBA: Android's usual framebuffer */
+    int8_t shift[4];
+    uint32_t constant;
+} GPUSwizzle;
+
+static GPUSwizzle gpu_swizzle_prepare(uint32_t format)
 {
-    if (((format >> 16) & 4095) == 0x688) { return color; }
-    uint32_t out = 0;
+    GPUSwizzle sw = { .identity = ((format >> 16) & 4095) == 0x688,
+                      .swap_rb = ((format >> 16) & 4095) == 0x60a };
     for (unsigned c = 0; c < 4; c++) {
         unsigned s = (format >> (16 + c * 3)) & 7;
-        unsigned v = s < 4 ? (color >> (s * 8)) & 255 : s == 5 ? 255 : 0;
-        out |= v << (c * 8);
+        sw.shift[c] = s < 4 ? s * 8 : -1;
+        sw.constant |= s == 5 ? 255u << (c * 8) : 0;
+    }
+    return sw;
+}
+
+static inline uint32_t gpu_swizzle_apply(const GPUSwizzle *sw, uint32_t color)
+{
+    if (sw->identity) { return color; }
+    if (sw->swap_rb) {
+        return (color & 0xff00ff00) | ((color >> 16) & 0xff) | ((color & 0xff) << 16);
+    }
+    uint32_t out = sw->constant;
+    for (unsigned c = 0; c < 4; c++) {
+        if (sw->shift[c] >= 0) {
+            out |= ((color >> sw->shift[c]) & 255) << (c * 8);
+        }
     }
     return out;
 }
 
-static unsigned gpu_u_order(unsigned x, unsigned y)
+static uint32_t gpu_swizzle(uint32_t color, uint32_t format)
 {
-    unsigned offset = 0;
-    for (unsigned b = 0; b < 4; b++) {
-        offset |= (((x ^ y) >> b) & 1) << (2 * b);
-        offset |= ((y >> b) & 1) << (2 * b + 1);
+    if (((format >> 16) & 4095) == 0x688) { return color; }
+    GPUSwizzle sw = gpu_swizzle_prepare(format);
+    return gpu_swizzle_apply(&sw, color);
+}
+
+/* The u-interleaved order of a pixel within its 16x16 tile, by (y & 15) * 16 + (x & 15) */
+static const uint8_t *gpu_u_order_table(void)
+{
+    static uint8_t table[256];
+    static bool ready;
+    if (!qatomic_load_acquire(&ready)) {
+        for (unsigned i = 0; i < 256; i++) {
+            unsigned x = i & 15, y = i >> 4, offset = 0;
+            for (unsigned b = 0; b < 4; b++) {
+                offset |= (((x ^ y) >> b) & 1) << (2 * b);
+                offset |= ((y >> b) & 1) << (2 * b + 1);
+            }
+            table[i] = offset;
+        }
+        qatomic_store_release(&ready, true);
     }
-    return offset;
+    return table;
+}
+
+static inline unsigned gpu_u_order(unsigned x, unsigned y)
+{
+    return gpu_u_order_table()[(y & 15) * 16 + (x & 15)];
 }
 
 
@@ -1551,12 +1598,32 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
          * libc uses the host's native vector copy on Apple Silicon. */
         memcpy(packed, image, image_size);
     } else {
+        /* Decode the format and the tile order once, not per pixel */
+        GPUSwizzle sw = gpu_swizzle_prepare(format);
+        const uint8_t *order = gpu_u_order_table();
         for (unsigned y = first_y; y < last_y; y++) {
-            for (unsigned x = first_x; x < last_x; x++) {
-                size_t index = block == 2 ? (size_t)y * width + x :
-                    (size_t)(y / 16) * tile_width * 16 + (x / 16) * 256 + gpu_u_order(x, y);
-                gpu_put32(packed + index * 4,
-                          gpu_swizzle(gpu_u32(image + ((size_t)y * width + x) * 4), format));
+            const uint8_t *src = image + (size_t)y * width * 4;
+            if (block == 2 && sw.swap_rb) {
+                /* A straight loop the compiler vectorizes */
+                uint8_t *dst = packed + (size_t)y * width * 4;
+                for (unsigned x = first_x; x < last_x; x++) {
+                    uint32_t c = gpu_u32(src + x * 4);
+                    gpu_put32(dst + x * 4, (c & 0xff00ff00) | ((c >> 16) & 0xff) |
+                                           ((c & 0xff) << 16));
+                }
+            } else if (block == 2) {
+                uint8_t *dst = packed + (size_t)y * width * 4;
+                for (unsigned x = first_x; x < last_x; x++) {
+                    gpu_put32(dst + x * 4, gpu_swizzle_apply(&sw, gpu_u32(src + x * 4)));
+                }
+            } else {
+                size_t row = (size_t)(y / 16) * tile_width * 16;
+                const uint8_t *urow = order + (y & 15) * 16;
+                for (unsigned x = first_x; x < last_x; x++) {
+                    size_t index = row + (x / 16) * 256 + urow[x & 15];
+                    gpu_put32(packed + index * 4,
+                              gpu_swizzle_apply(&sw, gpu_u32(src + x * 4)));
+                }
             }
         }
     }
