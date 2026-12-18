@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* TCC803x VIOC register model, fixed offline conversion and RGB scanout.
- * Progressive display timing uses an explicit 88.2 MHz virtual-board input.
+ * Progressive display timing runs from a fixed pixel clock (VIOC_INPUT_CLOCK_HZ).
  *
  * Ported from a model published under the same licence; its register
  * knowledge is kept intact.
@@ -139,8 +139,11 @@ static uint32_t vioc_selected_sources(const TccVIOCRegs *s,
 
 /* stLTIMING encodes each progressive timing component as count - 1.
  * DCLKDIV zero leaves the input unscaled; otherwise the DRM driver divides
- * by 2 * DCLKDIV. Use exact total pixel clocks and round only the final ns. */
-#define VIOC_INPUT_CLOCK_HZ 88200000ULL
+ * by 2 * DCLKDIV. Use exact total pixel clocks and round only the final ns.
+ * The pixel clock comes from the LVDS PHY's PLL, which is not modelled: this
+ * is the clock that refreshes the panel at its 60 Hz with the stock
+ * timing, 2162 x 768 clocks a frame. */
+#define VIOC_INPUT_CLOCK_HZ (2162ULL * 768 * 60)
 #define VIOC_DISP_IREQ_DD 0x10
 #define VIOC_NEXT_VSR 0
 #define VIOC_NEXT_VSF 1
