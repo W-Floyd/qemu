@@ -97,19 +97,31 @@ static bool gpu_texture_load_index_mode(GPUExec *e, const uint8_t *draw,
     t->pixels = malloc(size);
     uint8_t *row = malloc(row_bytes);
     if (!t->pixels || !row) { free(row); return false; }
+    const uint8_t *u_order = gpu_u_order_table();
     bool ok = true;
     for (unsigned y = 0; y < rows && ok; y++) {
         if (!gpu_memory(e, base + (uint64_t)y * stride, row, row_bytes, false)) { ok = false; break; }
-        if (block == 2 && bytes_per_pixel == 4) { memcpy(t->pixels + (size_t)y * row_bytes, row, row_bytes); }
-        else {
-            unsigned tile_rows = block == 2 ? 1 : 16;
-            for (unsigned dy = 0; dy < tile_rows && y * tile_rows + dy < t->height; dy++) {
-                for (unsigned x = 0; x < t->width; x++) {
-                    size_t off = block == 2 ? x : (x / 16) * 256 + gpu_u_order(x, dy);
-                    uint8_t *pixel = t->pixels + ((size_t)(y * tile_rows + dy) * t->width + x) * 4;
-                    if (alpha) { gpu_put32(pixel, (uint32_t)row[off] << 24); }
-                    else if (t->r16f) { gpu_put32(pixel, row[off * 2] | (uint32_t)row[off * 2 + 1] << 8); }
-                    else { memcpy(pixel, row + off * 4, 4); }
+        if (block == 2 && bytes_per_pixel == 4) { memcpy(t->pixels + (size_t)y * row_bytes, row, row_bytes); continue; }
+        unsigned tile_rows = block == 2 ? 1 : 16;
+        for (unsigned dy = 0; dy < tile_rows && y * tile_rows + dy < t->height; dy++) {
+            uint32_t *out = (uint32_t *)(t->pixels + (size_t)(y * tile_rows + dy) * t->width * 4);
+            /* Linear: element x at x. Tiled: 16x16 tiles of 256 elements in U order. */
+            const uint8_t *lane = u_order + dy * 16;
+            for (unsigned x0 = 0; x0 < t->width; x0 += 16) {
+                unsigned n = MIN(16u, t->width - x0);
+                const uint8_t *src = row + (size_t)(block == 2 ? x0 : x0 * 16) * bytes_per_pixel;
+                uint32_t *dst = out + x0;
+                if (bytes_per_pixel == 4) {
+                    for (unsigned i = 0; i < n; i++) { memcpy(&dst[i], src + (block == 2 ? i : lane[i]) * 4, 4); }
+                } else if (alpha) {
+                    for (unsigned i = 0; i < n; i++) {
+                        dst[i] = cpu_to_le32((uint32_t)src[block == 2 ? i : lane[i]] << 24);
+                    }
+                } else {
+                    for (unsigned i = 0; i < n; i++) {
+                        const uint8_t *h = src + (block == 2 ? i : lane[i]) * 2;
+                        dst[i] = cpu_to_le32(h[0] | (uint32_t)h[1] << 8);
+                    }
                 }
             }
         }

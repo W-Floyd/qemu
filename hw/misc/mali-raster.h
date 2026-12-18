@@ -374,6 +374,7 @@ static bool gpu_export_half(const uint32_t words[2], uint32_t *color)
 #include "mali-blend.h"
 
 static unsigned gpu_u_order(unsigned x, unsigned y);
+static const uint8_t *gpu_u_order_table(void);
 static uint32_t gpu_swizzle(uint32_t color, uint32_t format);
 #include "mali-texture.h"
 
