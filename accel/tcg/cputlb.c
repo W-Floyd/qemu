@@ -472,16 +472,58 @@ static inline void tlb_flush_vtlb_page_locked(CPUState *cpu, int mmu_idx,
     tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
 }
 
-/* Return true if the entire tlb was flushed. */
+/*
+ * @page lies in the one range covering every large page in the TLB, which
+ * grows to span unrelated small mappings (for a 32-bit Linux guest, the
+ * lowmem sections and the kmap fixmap). Drop the entries of the large pages
+ * that contain @page, and @page itself, rather than the whole TLB. Return
+ * whether a large page went: its jump cache entries are not confined to the
+ * pages around @page.
+ */
+static bool tlb_flush_page_in_large_range_locked(CPUState *cpu, int midx,
+                                                 vaddr page)
+{
+    CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
+    CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
+    size_t n = tlb_n_entries(f);
+    bool large = false;
+
+    /* Past this, scanning the table costs more than refilling it */
+    if (n > 4096) {
+        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+        return true;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned lg = d->fulltlb[i].lg_page_size;
+        if (lg > TARGET_PAGE_BITS &&
+            tlb_flush_entry_mask_locked(&f->table[i], page, -(vaddr)1 << lg)) {
+            tlb_n_used_entries_dec(cpu, midx);
+            large = true;
+        }
+    }
+    for (int k = 0; k < CPU_VTLB_SIZE; k++) {
+        unsigned lg = d->vfulltlb[k].lg_page_size;
+        if (lg > TARGET_PAGE_BITS &&
+            tlb_flush_entry_mask_locked(&d->vtable[k], page, -(vaddr)1 << lg)) {
+            tlb_n_used_entries_dec(cpu, midx);
+            large = true;
+        }
+    }
+    if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+        tlb_n_used_entries_dec(cpu, midx);
+    }
+    tlb_flush_vtlb_page_locked(cpu, midx, page);
+    return large;
+}
+
+/* Return true if the jump cache needs a full flush. */
 static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
 {
     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
     vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
 
-    /* Check if we need to flush due to large pages.  */
     if ((page & lp_mask) == lp_addr) {
-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
-        return true;
+        return tlb_flush_page_in_large_range_locked(cpu, midx, page);
     }
     if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
         tlb_n_used_entries_dec(cpu, midx);
