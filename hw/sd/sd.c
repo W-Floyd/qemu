@@ -143,6 +143,14 @@ QEMU_BUILD_BUG_MSG(sizeof(RPMBDataFrame) != 512,
 struct SDState {
     DeviceState parent_obj;
 
+    /*
+     * Whether blk holds a medium, once known. blk_is_inserted() is a
+     * coroutine round trip, which the data paths would otherwise pay for
+     * every block; it changes only with a media change (sd_cardchange).
+     */
+    bool medium_known;
+    bool medium;
+
     /* SD Memory Card Registers */
     uint32_t ocr;
     uint8_t scr[8];
@@ -960,7 +968,11 @@ static void sd_reset(DeviceState *dev)
 
 static bool sd_get_inserted(SDState *sd)
 {
-    return sd->blk && blk_is_inserted(sd->blk);
+    if (!sd->medium_known) {
+        sd->medium = sd->blk && blk_is_inserted(sd->blk);
+        sd->medium_known = true;
+    }
+    return sd->medium;
 }
 
 static bool sd_get_readonly(SDState *sd)
@@ -973,7 +985,10 @@ static void sd_cardchange(void *opaque, bool load, Error **errp)
     SDState *sd = opaque;
     DeviceState *dev = DEVICE(sd);
     SDBus *sdbus;
-    bool inserted = sd_get_inserted(sd);
+    bool inserted;
+
+    sd->medium_known = false;
+    inserted = sd_get_inserted(sd);
     bool readonly = sd_get_readonly(sd);
 
     if (inserted) {
@@ -2514,7 +2529,7 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
     sd_rsp_type_t rtype;
     int rsplen;
 
-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
+    if (!sd_get_inserted(sd)) {
         return 0;
     }
 
@@ -2691,7 +2706,7 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
     int i;
     const uint8_t *value = buf;
 
-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
+    if (!sd_get_inserted(sd)) {
         return length;
     }
 
@@ -2842,7 +2857,7 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
     uint32_t blk_len;
     uint8_t *value = buf;
 
-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
+    if (!sd_get_inserted(sd)) {
         memset(buf, dummy_byte, length);
         return length;
     }
